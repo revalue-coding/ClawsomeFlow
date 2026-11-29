@@ -210,8 +210,6 @@ const zh = {
     searchEmptyHint: "请尝试其他关键词。",
     new: "新建 Flow",
     importButton: "导入 Flow",
-    exportButton: "导出",
-    exportTitle: "下载这个 Flow 的 JSON 文件（可在其他实例「导入 Flow」）",
     importModal: {
       title: "导入 Flow",
       hint: "选择本地的 Flow JSON 文件（可多选）。导入后会新建 Flow 并留在列表中；缺少或格式不正确的字段会按空导入，进入编辑界面补全后再保存。",
@@ -292,6 +290,9 @@ const zh = {
     exportFlow: "导出 Flow",
     exportFlowTitle: "下载已保存版本的 Flow JSON（未保存的修改不包含在内）",
     exportFlowFailed: "导出失败：{{message}}",
+    exportFlowConfirmTitle: "导出 Flow",
+    exportFlowConfirm: "将导出为 Flow 模板 JSON 文件：{{file}}\n\n· 内容：服务器上已保存的版本（名称、总体目标、全部节点、执行者与运行配置），未保存的修改不包含在内；\n· 不包含远程调用的配对凭证等密钥；\n· 可在 Flow 列表的「导入 Flow」中重新导入。\n\n确认导出吗？",
+    exportFlowConfirmOk: "确认导出",
     remoteCallInfoTitle: "远程调用信息",
     remoteCallInfoCopied:
       "已复制远程调用信息到剪贴板。请在发起方 Flow 的「远程ClawsomeFlow」执行节点中粘贴到「远端 Flow调用信息」框，然后保存该节点即可自动注册。",

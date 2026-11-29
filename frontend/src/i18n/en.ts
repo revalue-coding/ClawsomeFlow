@@ -210,8 +210,6 @@ const en = {
     searchEmptyHint: "Try a different keyword.",
     new: "New Flow",
     importButton: "Import Flow",
-    exportButton: "Export",
-    exportTitle: "Download this Flow as JSON (import it elsewhere with \"Import Flow\")",
     importModal: {
       title: "Import Flow",
       hint: "Pick one or more local Flow JSON files. Each import creates a new Flow and you stay on this list; missing or malformed fields are imported as empty — complete them in the editor and save.",
@@ -292,6 +290,9 @@ const en = {
     exportFlow: "Export Flow",
     exportFlowTitle: "Download the saved version of this Flow as JSON (unsaved edits are not included)",
     exportFlowFailed: "Export failed: {{message}}",
+    exportFlowConfirmTitle: "Export Flow",
+    exportFlowConfirm: "The Flow will be exported as a Flow template JSON file: {{file}}\n\n· Content: the version saved on the server (name, overall goal, every node, executors and run settings); unsaved edits are not included.\n· No secrets such as remote-call pairing credentials are included.\n· It can be imported again with \"Import Flow\" on the Flow list.\n\nExport now?",
+    exportFlowConfirmOk: "Export",
     remoteCallInfoTitle: "Remote call info",
     remoteCallInfoCopied:
       "Remote call info copied to clipboard. Paste it into the origin Flow's \"Remote ClawsomeFlow\" execution node (\"Remote Flow call info\" box); saving the node registers it automatically.",

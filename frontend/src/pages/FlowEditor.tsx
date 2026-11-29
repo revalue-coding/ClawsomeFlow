@@ -2475,13 +2475,27 @@ export function FlowEditor() {
               type="button"
               className="btn-outline"
               onClick={() => {
-                downloadFlowExport(id, name).catch((e) =>
-                  setError(
-                    t("flowEditor.exportFlowFailed", {
-                      message: e instanceof ApiError ? e.message : String(e),
+                void (async () => {
+                  const ok = await confirm(
+                    t("flowEditor.exportFlowConfirm", {
+                      file: `${(name.trim() || id).replace(/[\\/:*?"<>|]+/g, "_")}.json`,
                     }),
-                  ),
-                );
+                    {
+                      title: t("flowEditor.exportFlowConfirmTitle"),
+                      okText: t("flowEditor.exportFlowConfirmOk"),
+                    },
+                  );
+                  if (!ok) return;
+                  try {
+                    await downloadFlowExport(id, name);
+                  } catch (e) {
+                    setError(
+                      t("flowEditor.exportFlowFailed", {
+                        message: e instanceof ApiError ? e.message : String(e),
+                      }),
+                    );
+                  }
+                })();
               }}
               disabled={submitting || deleting}
               title={t("flowEditor.exportFlowTitle")}

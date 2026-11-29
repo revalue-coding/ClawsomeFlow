@@ -15,7 +15,6 @@ import {
 import { Card, EmptyState, ErrorBox, Loading, Modal } from "@/components/ui";
 import { FlowIcon, RunIcon } from "@/components/icons";
 import { getRunInputFields } from "@/lib/flowRuntime";
-import { downloadFlowExport } from "@/lib/flowExport";
 import { useSessionBackedState } from "@/lib/sessionState";
 import { useDialog } from "@/components/dialog";
 
@@ -332,22 +331,6 @@ export function FlowList() {
                     <td className="px-4 py-3 align-top">
                       <div className="flex items-center justify-end gap-2 whitespace-nowrap">
                         <FlowNotifyButton flow={f} onSaved={load} />
-                        <button
-                          type="button"
-                          className="btn-outline"
-                          title={t("flowList.exportTitle")}
-                          onClick={() => {
-                            downloadFlowExport(f.id, f.name).catch((e) =>
-                              setError(
-                                t("flowEditor.exportFlowFailed", {
-                                  message: e instanceof ApiError ? e.message : String(e),
-                                }),
-                              ),
-                            );
-                          }}
-                        >
-                          {t("flowList.exportButton")}
-                        </button>
                         <button
                           className="btn-primary"
                           disabled={inflight}
