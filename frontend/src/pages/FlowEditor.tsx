@@ -1217,6 +1217,10 @@ export function FlowEditor() {
     isOpenclawKind(leaderKind) ? "" : leaderRepo.trim(),
   );
   const leaderRepoCheckSeededRef = useRef(false);
+  /** Repo path seeded from the loaded Flow (not typed / picked by the user).
+   *  A check of exactly that path never prompts — no "create repo?" confirm,
+   *  no alert, no revert, no branch reset — it only loads the branch list. */
+  const leaderSilentRepoRef = useRef<string | null>(null);
   /** Repo + branch before the current edit (focus / select / pick); restored on check failure. */
   const leaderRepoBeforeEditRef = useRef({ repo: "", branch: "" });
 
@@ -1239,7 +1243,8 @@ export function FlowEditor() {
     setLeaderRepoToCheck(snap.repo.trim());
   }
 
-  function commitLeaderRepoCheck(repo: string) {
+  function commitLeaderRepoCheck(repo: string, opts: { silent?: boolean } = {}) {
+    leaderSilentRepoRef.current = opts.silent ? repo.trim() : null;
     setLeaderRepoToCheck(repo.trim());
     leaderRepoCheckSeededRef.current = true;
   }
@@ -1295,6 +1300,10 @@ export function FlowEditor() {
    *  user can fix every issue in one pass instead of resubmitting
    *  once per error. */
   const [saveBlockers, setSaveBlockers] = useState<string[] | null>(null);
+  /** Validation is surfaced only once the user tries to save: opening a Flow
+   *  (including an incomplete imported one) or cancelling never shows errors.
+   *  After the first save attempt the inline markers stay live while fixing. */
+  const [showIssues, setShowIssues] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [repoIssue, setRepoIssue] = useSessionBackedState<RepoIssue | null>(
@@ -1433,7 +1442,7 @@ export function FlowEditor() {
           setLeaderIsTemporary(summary.ownerKind !== "openclaw" && summary.ownerIsTemporary);
           setLeaderRepo(summary.ownerRepo);
           setLeaderTargetBranch(summary.ownerTargetBranch.trim());
-          commitLeaderRepoCheck(summary.ownerRepo);
+          commitLeaderRepoCheck(summary.ownerRepo, { silent: true });
         }
         setHydrated(true);
       })
@@ -1538,12 +1547,13 @@ export function FlowEditor() {
     let cancelled = false;
     setLeaderBranchLoading(true);
     const branchBeforeCheck = leaderTargetBranch;
+    const silent = leaderSilentRepoRef.current === repo;
     void (async () => {
       const out = await ensureRepoAndListBranches({
         repo,
         preserveBranch: branchBeforeCheck,
         agentLabel: leaderId.trim() || t("flowEditor.repoIssue.unknownAgent"),
-        confirmCreate: confirm,
+        confirmCreate: silent ? async () => false : confirm,
         messages: repoBranchMessages(t),
       });
       if (cancelled) return;
@@ -1551,6 +1561,7 @@ export function FlowEditor() {
         setLeaderBranchOptions([]);
         setLeaderBranchEditable(false);
         setLeaderBranchLoading(false);
+        if (silent) return;
         if (out.cancelled || out.invalidPath) {
           revertLeaderRepoAfterEdit();
           if (out.invalidPath) {
@@ -1564,8 +1575,12 @@ export function FlowEditor() {
       if (out.result.path && out.result.path !== leaderRepo) {
         setLeaderRepo(out.result.path);
       }
+      // A silent (on-open) check never edits what was loaded: a branch missing
+      // from this repo is reported by the save-time check instead.
       setLeaderTargetBranch(
-        branchAfterRepoCheck(branchBeforeCheck, out.result.branches),
+        silent
+          ? branchBeforeCheck
+          : branchAfterRepoCheck(branchBeforeCheck, out.result.branches),
       );
       setLeaderBranchLoading(false);
     })();
@@ -1583,7 +1598,7 @@ export function FlowEditor() {
     if (isOpenclawKind(leaderKind)) return;
     const repo = leaderRepo.trim();
     if (!repo) return;
-    commitLeaderRepoCheck(repo);
+    commitLeaderRepoCheck(repo, { silent: true });
   }, [leaderKind, hydrated]);
 
   // ── derived state -------------------------------------------------
@@ -2203,6 +2218,7 @@ export function FlowEditor() {
   }
 
   async function onSubmit() {
+    setShowIssues(true);
     const detectedNow = await refreshOwnerKindsFast({ silent: true });
     const ownerKindsNow = mergeOwnerKindAvailability(
       detectedNow,
@@ -2448,6 +2464,36 @@ export function FlowEditor() {
                 title={t("flowEditor.remoteCallInfoCopy")}
               >
                 {t("flowEditor.remoteCallInfoCopy")}
+              </button>
+              <button
+                type="button"
+                className="btn-outline !px-2 !py-0.5 text-xs"
+                onClick={() => {
+                  void (async () => {
+                    try {
+                      const exported = await api.exportFlow(id);
+                      const base = (name.trim() || id).replace(/[\\/:*?"<>|]+/g, "_");
+                      const blob = new Blob([JSON.stringify(exported, null, 2)], {
+                        type: "application/json",
+                      });
+                      const url = URL.createObjectURL(blob);
+                      const link = document.createElement("a");
+                      link.href = url;
+                      link.download = `${base}.json`;
+                      link.click();
+                      URL.revokeObjectURL(url);
+                    } catch (e) {
+                      setError(
+                        t("flowEditor.exportFlowFailed", {
+                          message: e instanceof ApiError ? e.message : String(e),
+                        }),
+                      );
+                    }
+                  })();
+                }}
+                title={t("flowEditor.exportFlowTitle")}
+              >
+                {t("flowEditor.exportFlow")}
               </button>
             </div>
           )}
@@ -2863,7 +2909,7 @@ export function FlowEditor() {
           {t("flowEditor.tasksHint")}
         </div>
 
-        {globalIssues.length > 0 && (
+        {showIssues && globalIssues.length > 0 && (
           <ErrorBox>
             <div className="space-y-1">
               {globalIssues.map((msg) => (
@@ -2899,9 +2945,9 @@ export function FlowEditor() {
                     key={row.rowKey}
                     row={row}
                     allTasks={tasks}
-                    issue={issue}
-                    violatesLeader={violatesLeader}
-                    summaryMissingDeps={summaryMissingDeps}
+                    issue={showIssues ? issue : undefined}
+                    violatesLeader={showIssues && violatesLeader}
+                    summaryMissingDeps={showIssues && summaryMissingDeps}
                     canMoveUp={!row.isLeaderSummary && nonSummaryIdx > 0}
                     canMoveDown={
                       !row.isLeaderSummary && nonSummaryIdx < nonSummaryTotal - 1
@@ -3452,6 +3498,14 @@ function TaskEditModal({
   );
   /** Repo + branch before the current edit; restored on check failure. */
   const repoBeforeEditRef = useRef({ repo: "", branch: "" });
+  /** The row's repo as the modal opened. Checking that path never prompts or
+   *  edits the row; problems surface when the user saves. Cleared as soon as
+   *  the user commits a repo themselves. */
+  const openingRepoRef = useRef<string | null>(
+    isOpenclawKind(initialRow.ownerKind) || isExternalKind(initialRow.ownerKind)
+      ? null
+      : initialRow.ownerRepo.trim() || null,
+  );
   /** Workspace binding captured when entering external mode, restored when the
    *  user switches back to a persistent/temporary agent in the same modal. */
   const nonExternalWorkspaceRef = useRef({
@@ -3517,6 +3571,7 @@ function TaskEditModal({
   }
 
   function commitRepoCheck(repo: string) {
+    openingRepoRef.current = null;
     setRepoToCheck(repo.trim());
   }
 
@@ -3545,12 +3600,13 @@ function TaskEditModal({
     let cancelled = false;
     setBranchLoading(true);
     const branchBeforeCheck = draft.ownerTargetBranch;
+    const silent = openingRepoRef.current === repo;
     void (async () => {
       const out = await ensureRepoAndListBranches({
         repo,
         preserveBranch: branchBeforeCheck,
         agentLabel: draft.ownerId.trim() || t("flowEditor.repoIssue.unknownAgent"),
-        confirmCreate: confirm,
+        confirmCreate: silent ? async () => false : confirm,
         messages: repoBranchMessages(t),
       });
       if (cancelled) return;
@@ -3558,6 +3614,7 @@ function TaskEditModal({
         setBranchOptions([]);
         setBranchEditable(false);
         setBranchLoading(false);
+        if (silent) return;
         if (out.cancelled || out.invalidPath) {
           revertRepoAfterEdit();
           if (out.invalidPath) {
@@ -3572,10 +3629,9 @@ function TaskEditModal({
       setBranchEditable(out.result.editable);
       setDraft((prev) => {
         const nextRepo = out.result.path || repo;
-        const keepBranch = branchAfterRepoCheck(
-          branchBeforeCheck,
-          out.result.branches,
-        );
+        const keepBranch = silent
+          ? branchBeforeCheck
+          : branchAfterRepoCheck(branchBeforeCheck, out.result.branches);
         if (prev.ownerRepo === nextRepo && prev.ownerTargetBranch === keepBranch) {
           return prev;
         }
@@ -6679,10 +6735,14 @@ function specToRows(spec: FlowSpec): TaskRow[] {
     // inline custom agent (no ref — never UI-authored) falls back to using its
     // own agent id as the ref; validate() will flag it as unregistered so the
     // user re-picks a registered custom agent.
-    const ownerKind: OwnerKind =
-      a?.kind === "custom"
+    // A task whose agent is missing (an imported, incomplete Flow) has no
+    // platform yet — leave it unpicked rather than guessing one.
+    const ownerKind: OwnerKindDraft =
+      a === undefined
+        ? ""
+        : a.kind === "custom"
         ? customKindOf((a.customAgentRef ?? "").trim() || a.id)
-        : toOwnerKind(a?.kind);
+        : toOwnerKind(a.kind);
     return {
       rowKey: newRowKey(),
       id: tk.id,

@@ -59,6 +59,7 @@ from pydantic.alias_generators import to_camel
 from app.api._auth import current_user
 from app.api.errors import ApiError
 from app.config import Config, load_config
+from app.flow_import import ensure_flow_runnable
 from app.integrations.clawteam_cli import get_clawteam_cli
 from app.integrations.clawteam_mcp import get_mcp_client
 from app.logging_setup import get_logger
@@ -998,6 +999,7 @@ async def trigger_run(
             "FORBIDDEN", f"flow {flow_id!r} belongs to a different user",
             status_code=403,
         )
+    ensure_flow_runnable(flow)
     # Backfill legacy Flows created before the global "always cleanup team"
     # policy. Keep trigger non-blocking if optimistic update conflicts.
     if not flow.cleanup_team_on_finish:

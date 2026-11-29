@@ -1,0 +1,398 @@
+"""Lenient Flow import + the "incomplete Flow" state it can produce.
+
+The WebUI "导入 Flow" accepts files that are not ready to run yet: required
+fields may be empty. Every field is checked on its own — a value of the wrong
+shape is imported as empty (its default), never as an error — so the user can
+finish the Flow in the editor, where the normal save-time validation applies.
+
+An imported Flow that does not pass full validation is stored with the
+:data:`INCOMPLETE_VAR` marker in ``spec.variables`` (``"true"``). Its spec may
+not parse as a strict :class:`FlowSpec`, so:
+
+* every run entry point calls :func:`ensure_flow_runnable` first;
+* readers that need the spec of such a Flow use :func:`lenient_spec`;
+* a successful editor save (strict validation) drops the marker
+  (:func:`clear_incomplete_marker`).
+
+The marker string is a persisted on-disk contract — never rename it. Older
+versions ignore it (an unknown variable), so their Flow list keeps working.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Any
+
+from pydantic import BaseModel, TypeAdapter, ValidationError
+
+from app.models import (
+    AgentKind,
+    ExternalNodeConfig,
+    Flow,
+    FlowAgent,
+    FlowSpec,
+    FlowTask,
+    _new_id,
+    split_description,
+)
+
+INCOMPLETE_VAR = "csflow.import_incomplete"
+
+PARAM_FIELDS_VAR = "csflow.runtime.param_fields"
+_LEGACY_REQUIREMENT_VAR = "csflow.runtime.requirement"
+
+_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+#: Upper bound on Flows created from one imported document.
+MAX_IMPORT_FLOWS = 200
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Incomplete marker
+# ──────────────────────────────────────────────────────────────────────
+
+
+def _variables_of(spec: Any) -> dict[str, Any]:
+    if isinstance(spec, FlowSpec):
+        return spec.variables or {}
+    if isinstance(spec, dict):
+        raw = spec.get("variables")
+        return raw if isinstance(raw, dict) else {}
+    return {}
+
+
+def is_flow_incomplete(flow: Flow) -> bool:
+    return str(_variables_of(flow.spec).get(INCOMPLETE_VAR) or "").lower() == "true"
+
+
+def ensure_flow_runnable(flow: Flow) -> None:
+    """Refuse to start a run of a Flow that was imported incomplete."""
+    from app.api.errors import ApiError
+
+    if is_flow_incomplete(flow):
+        raise ApiError(
+            "FLOW_INCOMPLETE",
+            f"flow {flow.id!r} was imported with missing or invalid fields; "
+            "open it in the editor, complete it and save before running",
+            status_code=409,
+        )
+
+
+def clear_incomplete_marker(spec: FlowSpec) -> FlowSpec:
+    """Drop the marker from a spec that just passed full validation."""
+    if INCOMPLETE_VAR in (spec.variables or {}):
+        spec.variables = {k: v for k, v in spec.variables.items() if k != INCOMPLETE_VAR}
+    return spec
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Param fields (dict-level, works on any stored spec)
+# ──────────────────────────────────────────────────────────────────────
+
+
+def spec_param_fields(spec: Any) -> list[str]:
+    """Declared run-param field names of a stored spec, de-duplicated.
+
+    JSON array in ``variables[csflow.runtime.param_fields]``, with comma/newline
+    and legacy single-requirement fallbacks (same reading as the run dialog).
+    """
+    try:
+        variables = _variables_of(spec)
+        raw = variables.get(PARAM_FIELDS_VAR)
+        fields: list[str] = []
+        if isinstance(raw, str) and raw.strip():
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, list):
+                    fields = [str(x) for x in parsed]
+            except Exception:
+                fields = re.split(r"[\r\n,]+", raw)
+        if not fields:
+            legacy = variables.get(_LEGACY_REQUIREMENT_VAR)
+            if isinstance(legacy, str) and legacy.strip():
+                fields = [legacy]
+        seen: set[str] = set()
+        out: list[str] = []
+        for f in fields:
+            c = (f or "").strip()
+            if c and c not in seen:
+                seen.add(c)
+                out.append(c)
+        return out
+    except Exception:
+        return []
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Field-by-field sanitising
+# ──────────────────────────────────────────────────────────────────────
+
+
+def _pick(raw: dict[str, Any], name: str, alias: str | None) -> tuple[bool, Any]:
+    if name in raw:
+        return True, raw[name]
+    if alias and alias in raw:
+        return True, raw[alias]
+    return False, None
+
+
+def _valid_id(value: Any) -> str:
+    return value if isinstance(value, str) and _ID_RE.match(value) else ""
+
+
+def _sanitize_fields(
+    model: type[BaseModel],
+    raw: dict[str, Any],
+    *,
+    skip: set[str],
+) -> dict[str, Any]:
+    """Keep every field of ``model`` whose value has the declared type.
+
+    A missing or mistyped value is left out, so it falls back to the field's
+    default (or stays absent when the field is required).
+    """
+    out: dict[str, Any] = {}
+    for name, info in model.model_fields.items():
+        if name in skip:
+            continue
+        found, value = _pick(raw, name, info.alias)
+        if not found:
+            continue
+        # Strict JSON validation: the value must already have the JSON type the
+        # field declares ("yes" is not a boolean, "30" is not a number).
+        adapter = TypeAdapter(info.annotation)
+        try:
+            parsed = adapter.validate_json(json.dumps(value), strict=True)
+            out[name] = adapter.dump_python(parsed, mode="json")
+        except (ValidationError, ValueError, TypeError):
+            continue
+    return out
+
+
+def _sanitize_external(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    out = _sanitize_fields(ExternalNodeConfig, raw, skip=set())
+    if "channel" not in out:
+        return None
+    reply = str(out.get("reply_base_url") or "").strip()
+    if reply and not reply.startswith(("http://", "https://")):
+        out.pop("reply_base_url", None)
+    cmd = out.get("dispatch_command")
+    if cmd is not None and not [p for p in cmd if str(p).strip()]:
+        out.pop("dispatch_command", None)
+    return out
+
+
+def _sanitize_agent(raw: Any) -> dict[str, Any] | None:
+    """One agent, or None when it has no usable id or kind."""
+    if not isinstance(raw, dict):
+        return None
+    agent_id = _valid_id(raw.get("id"))
+    try:
+        kind = AgentKind(str(raw.get("kind") or "")).value
+    except ValueError:
+        kind = ""
+    if not agent_id or not kind:
+        return None
+    out = _sanitize_fields(FlowAgent, raw, skip={"id", "kind", "external"})
+    out["id"] = agent_id
+    out["kind"] = kind
+    branch = out.get("target_branch")
+    if isinstance(branch, str) and any(ch.isspace() for ch in branch.strip()):
+        out.pop("target_branch")
+    if kind == AgentKind.external.value:
+        found, ext_raw = _pick(raw, "external", "external")
+        ext = _sanitize_external(ext_raw) if found else None
+        if ext is not None:
+            out["external"] = ext
+    return out
+
+
+def _sanitize_task(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    out = _sanitize_fields(FlowTask, raw, skip={"id", "owner_agent_id", "subject"})
+    out["id"] = raw.get("id")  # resolved (and re-numbered if needed) by the caller
+    for name in ("owner_agent_id", "subject"):
+        found, value = _pick(raw, name, FlowTask.model_fields[name].alias)
+        out[name] = value if found and isinstance(value, str) else ""
+    if isinstance(out.get("timeout_seconds"), int) and out["timeout_seconds"] < 0:
+        out.pop("timeout_seconds")
+    if not out.get("output_summary_requirement") and isinstance(out.get("description"), str):
+        body, requirement = split_description(out["description"])
+        out["description"] = body
+        if requirement:
+            out["output_summary_requirement"] = requirement
+    return out
+
+
+def sanitize_spec(raw: Any) -> dict[str, Any]:
+    """Return a snake_case spec dict in which every field has a valid shape.
+
+    The result may still break business rules (no leader, empty repo, …) and
+    may even fail strict :class:`FlowSpec` parsing (e.g. a webhook node without
+    an endpoint) — that is what "incomplete" means.
+    """
+    src = raw if isinstance(raw, dict) else {}
+
+    agents: list[dict[str, Any]] = []
+    seen_agents: set[str] = set()
+    raw_agents = src.get("agents")
+    for item in raw_agents if isinstance(raw_agents, list) else []:
+        agent = _sanitize_agent(item)
+        if agent is None or agent["id"] in seen_agents:
+            continue
+        seen_agents.add(agent["id"])
+        agents.append(agent)
+
+    # Task ids are hidden from the user, so a missing / invalid / duplicate id
+    # is re-numbered (and the dependencies pointing at it follow) rather than
+    # left for a save-time error the user could not fix.
+    tasks: list[dict[str, Any]] = []
+    id_map: dict[str, str] = {}
+    used: set[str] = set()
+    raw_tasks = src.get("tasks")
+    for item in raw_tasks if isinstance(raw_tasks, list) else []:
+        task = _sanitize_task(item)
+        if task is None:
+            continue
+        original = task["id"]
+        task_id = _valid_id(original)
+        if not task_id or task_id in used:
+            task_id = _new_id("task")
+        if isinstance(original, str) and original and original not in id_map:
+            id_map[original] = task_id
+        used.add(task_id)
+        task["id"] = task_id
+        if not _valid_id(task["owner_agent_id"]):
+            task["owner_agent_id"] = ""
+        tasks.append(task)
+    for task in tasks:
+        deps: list[str] = []
+        for dep in task.get("depends_on") or []:
+            mapped = id_map.get(dep, dep)
+            if mapped in used and mapped != task["id"] and mapped not in deps:
+                deps.append(mapped)
+        task["depends_on"] = deps
+
+    variables: dict[str, str] = {}
+    raw_vars = src.get("variables")
+    if isinstance(raw_vars, dict):
+        variables = {
+            k: v for k, v in raw_vars.items() if isinstance(k, str) and isinstance(v, str)
+        }
+    return {"agents": agents, "tasks": tasks, "variables": variables}
+
+
+def _camel_keys(model: type[BaseModel], data: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in data.items():
+        info = model.model_fields.get(key)
+        out[(info.alias if info and info.alias else key)] = value
+    return out
+
+
+def lenient_spec(raw: Any, *, by_alias: bool = True) -> dict[str, Any]:
+    """Wire form of a stored spec: strict when it parses, sanitised otherwise."""
+    try:
+        return FlowSpec.model_validate(raw).model_dump(mode="json", by_alias=by_alias)
+    except (ValidationError, ValueError, TypeError):
+        pass
+    spec = sanitize_spec(raw)
+    if not by_alias:
+        return spec
+    agents = []
+    for agent in spec["agents"]:
+        converted = _camel_keys(FlowAgent, agent)
+        if isinstance(agent.get("external"), dict):
+            converted["external"] = _camel_keys(ExternalNodeConfig, agent["external"])
+        agents.append(converted)
+    return {
+        "agents": agents,
+        "tasks": [_camel_keys(FlowTask, t) for t in spec["tasks"]],
+        "variables": spec["variables"],
+    }
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Imported documents
+# ──────────────────────────────────────────────────────────────────────
+
+
+class ImportCandidate:
+    """One Flow found in an imported document, already sanitised."""
+
+    def __init__(self, *, flow_id: str, name: str, description: str, spec: dict[str, Any]):
+        self.flow_id = flow_id
+        self.name = name
+        self.description = description
+        self.spec = spec
+
+
+def _entry_to_candidate(entry: dict[str, Any], fallback_name: str) -> ImportCandidate:
+    name = entry.get("name")
+    description = entry.get("description")
+    spec_raw = entry.get("spec")
+    return ImportCandidate(
+        flow_id=_valid_id(entry.get("id")),
+        name=name.strip() if isinstance(name, str) and name.strip() else fallback_name,
+        description=description if isinstance(description, str) else "",
+        spec=sanitize_spec(spec_raw),
+    )
+
+
+def _looks_like_spec(doc: dict[str, Any]) -> bool:
+    return "agents" in doc or "tasks" in doc
+
+
+def candidates_from_document(doc: Any, *, fallback_name: str = "") -> list[ImportCandidate]:
+    """Find the Flows in an imported JSON document.
+
+    Accepted shapes: a single-Flow export (``{"flow": {...}}``), a collection
+    export (``{"flows": [...]}``), a bare Flow (``{"name", "spec", ...}``, e.g.
+    the Flow detail API response), a bare spec (``{"agents", "tasks", ...}``),
+    or a list of any of these. Raises ``ApiError(UNRECOGNIZED_FLOW_FILE)`` when
+    the document holds no Flow at all.
+    """
+    from app.api.errors import ApiError
+
+    fallback = (fallback_name or "").strip()
+    entries: list[dict[str, Any]] = []
+
+    def collect(node: Any, depth: int) -> None:
+        if depth > 2 or len(entries) >= MAX_IMPORT_FLOWS:
+            return
+        if isinstance(node, list):
+            for item in node:
+                collect(item, depth + 1)
+            return
+        if not isinstance(node, dict):
+            return
+        if isinstance(node.get("flow"), dict):
+            collect(node["flow"], depth + 1)
+        elif isinstance(node.get("flows"), list):
+            for item in node["flows"]:
+                collect(item, depth + 1)
+        elif "spec" in node:
+            entries.append(node)
+        elif _looks_like_spec(node):
+            entries.append({"spec": node})
+
+    collect(doc, 0)
+    if not entries:
+        raise ApiError(
+            "UNRECOGNIZED_FLOW_FILE",
+            "the file does not contain a Flow (expected a Flow export, "
+            "a Flow definition or a Flow spec)",
+            status_code=400,
+        )
+    return [_entry_to_candidate(e, fallback) for e in entries]
+
+
+def strict_spec_or_none(spec: dict[str, Any]) -> FlowSpec | None:
+    try:
+        return FlowSpec.model_validate(spec)
+    except (ValidationError, ValueError, TypeError):
+        return None

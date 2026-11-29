@@ -321,6 +321,25 @@ def test_delegate_unknown_flow_404(
     assert r.status_code == 404
 
 
+def test_delegate_refuses_an_incomplete_flow(app_client: TestClient) -> None:
+    from app.flow_import import INCOMPLETE_VAR
+
+    cfg = load_config()
+    save_config(cfg.model_copy(
+        update={"external_pair_tokens": {"machine-a": "s3cret"}},
+    ))
+    flow = _mk_flow()
+    flow.spec = {**flow.spec, "variables": {INCOMPLETE_VAR: "true"}}
+    get_storage().flow_update(flow, expected_version=flow.version)
+    r = app_client.post(
+        "/api/external/delegate",
+        json={"flowId": flow.id},
+        headers={"Authorization": "Bearer s3cret"},
+    )
+    assert r.status_code == 409
+    assert r.json()["error"] == "FLOW_INCOMPLETE"
+
+
 # ── guard: /api/external Host rule ──────────────────────────────────────
 
 

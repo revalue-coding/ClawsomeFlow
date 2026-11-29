@@ -55,6 +55,7 @@ export function FlowList() {
     activeCount: number;
     activeStatuses: string;
   } | null>("flow-list:pending-run-again", null, { isClosed: (value) => value === null });
+  const [notice, setNotice] = useState<string | null>(null);
   const navigate = useNavigate();
   const { t } = useTranslation();
 
@@ -139,6 +140,10 @@ export function FlowList() {
    * legitimate launch.
    */
   async function onRunClicked(flow: FlowSummary) {
+    if (flow.incomplete) {
+      setError(t("flowList.incompleteRunBlocked", { name: flow.name || flow.id }));
+      return;
+    }
     const TERMINAL = new Set([
       "completed",
       "completed_with_conflicts",
@@ -207,9 +212,18 @@ export function FlowList() {
           <h1 className="text-xl font-semibold text-ink-900">{t("flowList.title")}</h1>
           <p className="mt-1 text-sm text-ink-500">{t("flowList.titleHint")}</p>
         </div>
-        <SilentLink to="/flows/new" className="btn-primary">
-          + {t("flowList.new")}
-        </SilentLink>
+        <div className="flex shrink-0 items-center gap-2">
+          <FlowImportButton
+            onImported={(text) => {
+              setError(null);
+              setNotice(text);
+              void load();
+            }}
+          />
+          <SilentLink to="/flows/new" className="btn-primary">
+            + {t("flowList.new")}
+          </SilentLink>
+        </div>
       </div>
 
       <div className="max-w-md">
@@ -226,6 +240,19 @@ export function FlowList() {
         />
       </div>
 
+      {notice && (
+        <div className="flex items-start justify-between gap-3 rounded-md border border-emerald-200 bg-emerald-50/60 px-3 py-2 text-sm text-emerald-800">
+          <span>{notice}</span>
+          <button
+            type="button"
+            className="shrink-0 text-emerald-700 hover:text-emerald-900"
+            onClick={() => setNotice(null)}
+            aria-label={t("common.close")}
+          >
+            ×
+          </button>
+        </div>
+      )}
       {error && <ErrorBox>{error}</ErrorBox>}
       {!items && !error && <Loading />}
 
@@ -678,10 +705,18 @@ function FlowBadgeRow({ flow }: { flow: FlowSummary }) {
   const { t } = useTranslation();
   const kinds = (flow.agentKinds ?? []).slice(0, 4);
   const extraKinds = Math.max(0, (flow.agentKinds ?? []).length - kinds.length);
-  const hasBadges = flow.easyMode || flow.devMode || kinds.length > 0;
+  const hasBadges = flow.incomplete || flow.easyMode || flow.devMode || kinds.length > 0;
   if (!hasBadges) return null;
   return (
     <div className="mt-1 flex flex-wrap items-center gap-1">
+      {flow.incomplete && (
+        <span
+          className="inline-flex items-center rounded-full border border-amber-300 bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium text-amber-800"
+          title={t("flowList.incompleteTitle")}
+        >
+          {t("flowList.incompleteBadge")}
+        </span>
+      )}
       {flow.easyMode && (
         <span
           className="inline-block h-2.5 w-2.5 rounded-full bg-emerald-500 ring-2 ring-emerald-100"
@@ -778,5 +813,143 @@ function LeaderCell({
         </span>
       )}
     </div>
+  );
+}
+
+
+/**
+ * "导入 Flow": pick local JSON files; each becomes a NEW Flow. Malformed or
+ * missing fields are imported as empty (the backend marks such Flows
+ * incomplete). The user stays on the list — nothing navigates to the editor.
+ */
+function FlowImportButton({ onImported }: { onImported: (notice: string) => void }) {
+  const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
+  const [files, setFiles] = useState<File[]>([]);
+  const [busy, setBusy] = useState(false);
+  const [errors, setErrors] = useState<string[]>([]);
+
+  function reset() {
+    setFiles([]);
+    setErrors([]);
+  }
+
+  async function onSubmit() {
+    if (files.length === 0) {
+      setErrors([t("flowList.importModal.noFile")]);
+      return;
+    }
+    setBusy(true);
+    setErrors([]);
+    const failures: string[] = [];
+    let created = 0;
+    let incomplete = 0;
+    for (const file of files) {
+      let document: unknown;
+      try {
+        document = JSON.parse(await file.text());
+      } catch {
+        failures.push(t("flowList.importModal.parseError", { name: file.name }));
+        continue;
+      }
+      try {
+        const out = await api.importFlows({
+          document,
+          fallbackName: file.name.replace(/\.json$/i, ""),
+        });
+        created += out.created;
+        incomplete += out.incomplete;
+      } catch (e) {
+        failures.push(
+          t("flowList.importModal.fileFailed", {
+            name: file.name,
+            message: e instanceof ApiError ? e.message : String(e),
+          }),
+        );
+      }
+    }
+    setBusy(false);
+    if (created > 0) {
+      onImported(
+        incomplete > 0
+          ? t("flowList.importModal.doneIncomplete", { count: created, incomplete })
+          : t("flowList.importModal.done", { count: created }),
+      );
+    }
+    if (failures.length > 0) {
+      setErrors(failures);
+      return;
+    }
+    setOpen(false);
+    reset();
+  }
+
+  return (
+    <>
+      <button
+        type="button"
+        className="btn-outline"
+        onClick={() => {
+          reset();
+          setOpen(true);
+        }}
+      >
+        {t("flowList.importButton")}
+      </button>
+      <Modal
+        open={open}
+        onClose={() => {
+          if (busy) return;
+          setOpen(false);
+        }}
+        title={t("flowList.importModal.title")}
+        width="max-w-xl"
+      >
+        <div className="space-y-3">
+          <p className="text-sm text-ink-600">{t("flowList.importModal.hint")}</p>
+          <div>
+            <label className="label">{t("flowList.importModal.fileLabel")}</label>
+            <input
+              type="file"
+              accept=".json,application/json"
+              multiple
+              className="block w-full text-sm text-ink-700"
+              disabled={busy}
+              onChange={(e) => {
+                setErrors([]);
+                setFiles(Array.from(e.target.files ?? []));
+              }}
+            />
+          </div>
+          {errors.length > 0 && (
+            <ErrorBox>
+              <ul className="list-disc pl-5 space-y-0.5">
+                {errors.map((msg, i) => (
+                  <li key={i}>{msg}</li>
+                ))}
+              </ul>
+            </ErrorBox>
+          )}
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              className="btn-outline"
+              onClick={() => setOpen(false)}
+              disabled={busy}
+            >
+              {t("common.cancel")}
+            </button>
+            <button
+              type="button"
+              className="btn-primary"
+              onClick={() => void onSubmit()}
+              disabled={busy}
+            >
+              {busy ? t("flowList.importModal.submitting") : t("flowList.importModal.submit")}
+            </button>
+          </div>
+        </div>
+      </Modal>
+    </>
   );
 }

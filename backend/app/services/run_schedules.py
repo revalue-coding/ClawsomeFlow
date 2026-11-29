@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from app.flow_import import is_flow_incomplete
 from app.logging_setup import get_logger
 from app.models import (
     Flow,
@@ -150,6 +151,10 @@ def _normalize_items_for_user(
             raise ValueError(f"flow {flow_id!r} not found")
         if flow.owner_user != user:
             raise ValueError(f"flow {flow_id!r} belongs to a different user")
+        if is_flow_incomplete(flow):
+            raise ValueError(
+                f"flow {flow_id!r} is incomplete; complete and save it in the editor first"
+            )
         out.append(
             {
                 "flow_id": flow_id,
@@ -469,6 +474,15 @@ async def _trigger_configured_run(
             flow_owner=flow.owner_user,
         )
         return None, "flow_forbidden", f"flow {flow_id!r} belongs to a different user"
+    if is_flow_incomplete(flow):
+        logger.warning(
+            "run_schedule_flow_incomplete",
+            schedule_id=schedule.id,
+            flow_id=flow_id,
+        )
+        return None, "flow_incomplete", (
+            f"flow {flow_id!r} is incomplete; complete and save it in the editor first"
+        )
     try:
         run = _start_run_for_flow(
             flow=flow,

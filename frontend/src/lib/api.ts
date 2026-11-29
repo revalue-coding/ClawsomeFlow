@@ -357,12 +357,28 @@ export interface FlowSummary {
    *  (spec.variables csflow.notify_webhooks). >0 → highlight the notify
    *  button in the list. Older backends may omit this (treated as 0). */
   notifyChannelCount?: number;
+  /** True for a Flow imported with missing / invalid fields that has not been
+   *  completed and saved in the editor yet — it cannot be run. */
+  incomplete?: boolean;
 }
 
 export interface FlowDetail extends FlowSummary {
   cleanupTeamOnFinish: boolean;
   spec: FlowSpec;
   createdAt: string;
+}
+
+export interface FlowImportResultItem {
+  id: string;
+  name: string;
+  incomplete: boolean;
+  warnings?: FlowSaveWarning[];
+}
+
+export interface FlowImportResult {
+  results: FlowImportResultItem[];
+  created: number;
+  incomplete: number;
 }
 
 export interface FlowSaveWarning {
@@ -1177,6 +1193,12 @@ export const api = {
   ) =>
     request<FlowSaveResult>("PUT", `/api/flows/${id}`, payload),
   deleteFlow: (id: string) => request<void>("DELETE", `/api/flows/${id}`),
+  /** WebUI "导入 Flow": always creates new Flows; incomplete ones allowed. */
+  importFlows: (payload: { document: unknown; fallbackName?: string }) =>
+    request<FlowImportResult>("POST", "/api/flows/import-lenient", payload),
+  /** Portable single-Flow export (the saved version on the server). */
+  exportFlow: (id: string) =>
+    request<Record<string, unknown>>("GET", `/api/flows/${id}/export`),
 
   // External remote-node one-click wiring
   remoteCallInfo: (id: string) =>

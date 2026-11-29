@@ -43,6 +43,7 @@ from pydantic.alias_generators import to_camel
 
 from app.api.errors import ApiError
 from app.config import load_config
+from app.flow_import import ensure_flow_runnable
 from app.logging_setup import get_logger
 from app.models import (
     TERMINAL_RUN_STATUSES,
@@ -633,6 +634,8 @@ async def delegate_flow(
         raise ApiError(
             "NOT_FOUND", f"flow {payload.flow_id!r} not found", status_code=404,
         )
+
+    ensure_flow_runnable(flow)
 
     # Delegated runs are unattended like MCP triggers, but the origin brief
     # is attached ONLY to the Flow description (once). Injecting it into every

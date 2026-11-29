@@ -6,6 +6,8 @@ Endpoints:
 * ``GET    /api/flows/{flow_id}``     — fetch
 * ``PUT    /api/flows/{flow_id}``     — update (optimistic locking via version)
 * ``DELETE /api/flows/{flow_id}``     — delete (rejects if active runs)
+* ``POST   /api/flows/import-lenient`` — WebUI "导入 Flow" (may create
+  incomplete Flows; see app/flow_import.py)
 
 Optimistic locking: client must send the current ``version``; server bumps it
 on success. Mismatch returns ``409 VERSION_CONFLICT``.
@@ -13,8 +15,6 @@ on success. Mismatch returns ``409 VERSION_CONFLICT``.
 
 from __future__ import annotations
 
-import json
-import re
 from pathlib import PurePosixPath
 from typing import Annotated, Any
 
@@ -25,6 +25,16 @@ from sqlalchemy.exc import IntegrityError
 
 from app.api._auth import current_user
 from app.api.errors import ApiError
+from app.flow_import import (
+    INCOMPLETE_VAR,
+    ImportCandidate,
+    candidates_from_document,
+    clear_incomplete_marker,
+    is_flow_incomplete,
+    lenient_spec,
+    spec_param_fields,
+    strict_spec_or_none,
+)
 from app.flow_modes import flow_mode
 from app.logging_setup import get_logger
 from app.models import AgentKind, Flow, FlowSpec, iso_utc
@@ -78,6 +88,9 @@ class FlowSummary(_CamelModel):
     # Exposed on the summary so a caller (e.g. the MCP list_flows tool) can see
     # which inputs a Flow expects without fetching the full spec.
     param_fields: list[str] = []
+    # True for a Flow imported with missing / invalid fields that has not been
+    # completed and saved in the editor yet. Such a Flow cannot be run.
+    incomplete: bool = False
 
 
 class FlowDetail(_CamelModel):
@@ -90,6 +103,7 @@ class FlowDetail(_CamelModel):
     owner_user: str
     created_at: str
     updated_at: str
+    incomplete: bool = False
 
 
 class FlowListResponse(_CamelModel):
@@ -151,12 +165,28 @@ class FlowTemplateEntry(_CamelModel):
     spec: FlowSpec
 
 
+class FlowTemplateExportEntry(_CamelModel):
+    """Export-side twin of :class:`FlowTemplateEntry`.
+
+    Same wire shape, but the spec is passed through as a dict: an imported
+    Flow that is still incomplete has no strict :class:`FlowSpec` yet and must
+    still be exportable.
+    """
+
+    id: str | None = None
+    name: str
+    description: str = ""
+    cleanup_team_on_finish: bool = True
+    version: int | None = None
+    spec: dict[str, Any]
+
+
 class FlowTemplate(_CamelModel):
     """Single-Flow export envelope."""
 
     clawsomeflow_template: str = TEMPLATE_SCHEMA_VERSION
     kind: str = "flow"
-    flow: FlowTemplateEntry
+    flow: FlowTemplateExportEntry
 
 
 class FlowCollectionTemplate(_CamelModel):
@@ -164,7 +194,7 @@ class FlowCollectionTemplate(_CamelModel):
 
     clawsomeflow_template: str = TEMPLATE_SCHEMA_VERSION
     kind: str = "flowCollection"
-    flows: list[FlowTemplateEntry]
+    flows: list[FlowTemplateExportEntry]
 
 
 class FlowImportPayload(_CamelModel):
@@ -194,6 +224,28 @@ class FlowImportResponse(_CamelModel):
     failed: int = 0
 
 
+class FlowLenientImportPayload(_CamelModel):
+    """WebUI import body: the parsed JSON file, whatever its shape."""
+
+    document: Any = None
+    #: Used as the name of an imported Flow that carries none (the file name).
+    fallback_name: str = ""
+
+
+class FlowLenientImportItem(_CamelModel):
+    id: str
+    name: str
+    #: True when the Flow still needs to be completed in the editor.
+    incomplete: bool
+    warnings: list[FlowSaveWarning] = Field(default_factory=list)
+
+
+class FlowLenientImportResponse(_CamelModel):
+    results: list[FlowLenientImportItem]
+    created: int = 0
+    incomplete: int = 0
+
+
 # ──────────────────────────────────────────────────────────────────────
 # Mappers (DB row → response model)
 # ──────────────────────────────────────────────────────────────────────
@@ -219,44 +271,12 @@ def _spec_dev_mode(flow: Flow) -> bool:
         return False
 
 
-_PARAM_FIELDS_KEY = "csflow.runtime.param_fields"
-_LEGACY_REQUIREMENT_KEY = "csflow.runtime.requirement"
-
-
 def _spec_param_fields(flow: Flow) -> list[str]:
     """User-defined run parameter field names for the flow list view.
 
-    Mirrors the WebUI run dialog / ``cli/ops/runs._extract_param_fields``: a JSON
-    array in ``spec.variables[csflow.runtime.param_fields]``, with comma/newline
-    and legacy single-requirement fallbacks. De-duplicated, order preserved.
+    Mirrors the WebUI run dialog / ``cli/ops/runs._extract_param_fields``.
     """
-    try:
-        variables = (flow.spec or {}).get("variables") or {}
-        if not isinstance(variables, dict):
-            return []
-        raw = variables.get(_PARAM_FIELDS_KEY)
-        fields: list[str] = []
-        if isinstance(raw, str) and raw.strip():
-            try:
-                parsed = json.loads(raw)
-                if isinstance(parsed, list):
-                    fields = [str(x) for x in parsed]
-            except Exception:
-                fields = re.split(r"[\r\n,]+", raw)
-        if not fields:
-            legacy = variables.get(_LEGACY_REQUIREMENT_KEY)
-            if isinstance(legacy, str) and legacy.strip():
-                fields = [legacy]
-        seen: set[str] = set()
-        out: list[str] = []
-        for f in fields:
-            c = (f or "").strip()
-            if c and c not in seen:
-                seen.add(c)
-                out.append(c)
-        return out
-    except Exception:
-        return []
+    return spec_param_fields(flow.spec)
 
 
 def _spec_notify_channel_count(flow: Flow) -> int:
@@ -319,6 +339,7 @@ def _to_summary(flow: Flow) -> FlowSummary:
         dev_mode=_spec_dev_mode(flow),
         notify_channel_count=_spec_notify_channel_count(flow),
         param_fields=_spec_param_fields(flow),
+        incomplete=is_flow_incomplete(flow),
     )
 
 
@@ -335,18 +356,21 @@ def _to_detail(flow: Flow) -> FlowDetail:
         owner_user=flow.owner_user,
         created_at=iso_utc(flow.created_at),
         updated_at=iso_utc(flow.updated_at),
+        incomplete=is_flow_incomplete(flow),
     )
 
 
 def _serialize_spec(flow: Flow) -> dict[str, Any]:
     """Re-serialize the stored spec through FlowSpec so nested keys stay
-    camelCase on the wire. Shared by detail + template responses."""
-    return FlowSpec.model_validate(flow.spec).model_dump(mode="json", by_alias=True)
+    camelCase on the wire. Shared by detail + template responses. An
+    incomplete imported spec that does not parse strictly is returned in its
+    sanitised form (every field well-typed, required ones possibly empty)."""
+    return lenient_spec(flow.spec, by_alias=True)
 
 
-def _to_template_entry(flow: Flow) -> FlowTemplateEntry:
+def _to_template_entry(flow: Flow) -> FlowTemplateExportEntry:
     """DB row → portable template entry (keeps id + version for write-back)."""
-    return FlowTemplateEntry(
+    return FlowTemplateExportEntry(
         id=flow.id,
         name=flow.name,
         description=flow.description,
@@ -488,7 +512,7 @@ def create_flow(
         # Ignore client-provided value for forward compatibility.
         cleanup_team_on_finish=True,
         owner_user=user,
-    ).with_spec(payload.spec)
+    ).with_spec(clear_incomplete_marker(payload.spec))
     saved = storage.flow_create(flow)
     warnings = _collect_flow_save_warnings(payload.spec)
     return FlowCreateResponse(id=saved.id, version=saved.version, warnings=warnings)
@@ -507,7 +531,7 @@ def export_flows(
     non-owned id → 404); without ``ids`` export all of the caller's Flows."""
     if ids is not None:
         wanted = [s.strip() for s in ids.split(",") if s.strip()]
-        entries: list[FlowTemplateEntry] = []
+        entries: list[FlowTemplateExportEntry] = []
         for fid in wanted:
             flow = storage.flow_get(fid)
             if flow is None:
@@ -736,7 +760,7 @@ def _import_one(
             existing.description = entry.description
             # Product decision (mirrors create/update): always enable cleanup.
             existing.cleanup_team_on_finish = True
-            existing.with_spec(entry.spec)
+            existing.with_spec(clear_incomplete_marker(entry.spec))
             try:
                 updated = storage.flow_update(existing, expected_version=expected)
             except StorageVersionConflict as exc:
@@ -761,7 +785,7 @@ def _import_one(
             description=entry.description,
             cleanup_team_on_finish=True,
             owner_user=user,
-        ).with_spec(entry.spec)
+        ).with_spec(clear_incomplete_marker(entry.spec))
     else:
         # No id → brand-new Flow with a freshly generated id.
         flow = Flow(
@@ -769,7 +793,7 @@ def _import_one(
             description=entry.description,
             cleanup_team_on_finish=True,
             owner_user=user,
-        ).with_spec(entry.spec)
+        ).with_spec(clear_incomplete_marker(entry.spec))
 
     try:
         saved = storage.flow_create(flow)
@@ -818,6 +842,92 @@ def import_flows(
     )
 
 
+def _create_imported_flow(
+    candidate: ImportCandidate,
+    *,
+    user: str,
+    storage: StorageBackend,
+) -> FlowLenientImportItem:
+    """Store one imported Flow as a NEW Flow (never overwrites an existing one).
+
+    A Flow that passes the same checks as an editor save is stored normally;
+    anything else is stored as sanitised and marked incomplete.
+    """
+    spec_dict = candidate.spec
+    strict = strict_spec_or_none(spec_dict)
+    complete = False
+    if strict is not None and candidate.name.strip() and candidate.description.strip():
+        try:
+            validate_flow_against_db(strict, storage)
+            complete = True
+        except Exception:  # any failed check just means "finish it in the editor"
+            complete = False
+    if complete and strict is not None:
+        stored = clear_incomplete_marker(strict).model_dump(mode="json", by_alias=False)
+    else:
+        variables = dict(spec_dict.get("variables") or {})
+        variables[INCOMPLETE_VAR] = "true"
+        stored = {**spec_dict, "variables": variables}
+
+    # Keep the file's Flow id when it is free (remote nodes on other instances
+    # may reference it); otherwise mint a new one.
+    keep_id = bool(candidate.flow_id) and storage.flow_get(candidate.flow_id) is None
+    for attempt in range(2):
+        fields: dict[str, Any] = {
+            "name": candidate.name,
+            "description": candidate.description,
+            "cleanup_team_on_finish": True,
+            "owner_user": user,
+            "spec": stored,
+        }
+        if keep_id and attempt == 0:
+            fields["id"] = candidate.flow_id
+        try:
+            saved = storage.flow_create(Flow(**fields))
+            break
+        except IntegrityError:
+            if attempt == 1 or not keep_id:
+                raise
+    warnings = _collect_flow_save_warnings(strict) if complete and strict is not None else []
+    return FlowLenientImportItem(
+        id=saved.id, name=saved.name, incomplete=not complete, warnings=warnings,
+    )
+
+
+@router.post("/import-lenient", response_model=FlowLenientImportResponse)
+def import_flows_lenient(
+    payload: FlowLenientImportPayload,
+    user: UserDep,
+    storage: StorageDep,
+) -> FlowLenientImportResponse:
+    """WebUI "导入 Flow": create Flows from an uploaded JSON document.
+
+    Unlike ``/import`` (portable templates, strict, upsert by id) this always
+    creates new Flows and accepts incomplete ones: every field is checked on
+    its own and a mistyped value is imported as empty. Flows that cannot pass
+    the editor's save checks yet come back with ``incomplete=true`` and stay
+    unrunnable until they are completed and saved in the editor. Only a
+    document that contains no Flow at all is rejected
+    (``400 UNRECOGNIZED_FLOW_FILE``).
+    """
+    candidates = candidates_from_document(
+        payload.document, fallback_name=payload.fallback_name,
+    )
+    results = [
+        _create_imported_flow(c, user=user, storage=storage) for c in candidates
+    ]
+    logger.info(
+        "flows_imported_lenient",
+        user=user, created=len(results),
+        incomplete=sum(1 for r in results if r.incomplete),
+    )
+    return FlowLenientImportResponse(
+        results=results,
+        created=len(results),
+        incomplete=sum(1 for r in results if r.incomplete),
+    )
+
+
 @router.get("/{flow_id}", response_model=FlowDetail)
 def get_flow(
     flow_id: Annotated[str, Path()],
@@ -858,7 +968,7 @@ def update_flow(
     existing.description = payload.description
     # Product decision: always enable team cleanup after run finishes.
     existing.cleanup_team_on_finish = True
-    existing.with_spec(payload.spec)
+    existing.with_spec(clear_incomplete_marker(payload.spec))
     updated = storage.flow_update(existing, expected_version=payload.version)
     warnings = _collect_flow_save_warnings(payload.spec)
     return FlowCreateResponse(id=updated.id, version=updated.version, warnings=warnings)
@@ -1026,14 +1136,18 @@ def set_flow_notify_webhooks(
         seen.add(url)
         validated.append({"url": url, "format": _validate_webhook_format(ch.format)})
 
-    spec = FlowSpec.model_validate(flow.spec)
-    variables = dict(spec.variables or {})
+    # Read-modify-write on the stored dict (not through FlowSpec): an imported
+    # Flow that is still incomplete has no strict spec, and this endpoint only
+    # owns the one variable.
+    spec = dict(flow.spec or {})
+    raw_vars = spec.get("variables")
+    variables = dict(raw_vars) if isinstance(raw_vars, dict) else {}
     if validated:
         variables[FLOW_NOTIFY_WEBHOOKS_VAR] = serialize_flow_channels(validated)
     else:
         variables.pop(FLOW_NOTIFY_WEBHOOKS_VAR, None)
-    spec.variables = variables
-    flow.with_spec(spec)
+    spec["variables"] = variables
+    flow.spec = spec
     storage.flow_update(flow, expected_version=flow.version)
     logger.info("flow_notify_webhooks_updated", flow_id=flow_id, channels=len(validated))
     return _webhook_config_response(validated)
