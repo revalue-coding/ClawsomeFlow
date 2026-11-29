@@ -58,6 +58,7 @@ import {
   setDevMode,
 } from "@/lib/flowRuntime";
 import { branchAfterRepoCheck, ensureRepoAndListBranches } from "@/lib/flowRepoBranch";
+import { downloadFlowExport } from "@/lib/flowExport";
 import { openDirectoryHybrid, pickDirectoryHybrid } from "@/components/DirectoryBrowserDialog";
 import {
   clearSessionBackedKeys,
@@ -2465,40 +2466,29 @@ export function FlowEditor() {
               >
                 {t("flowEditor.remoteCallInfoCopy")}
               </button>
-              <button
-                type="button"
-                className="btn-outline !px-2 !py-0.5 text-xs"
-                onClick={() => {
-                  void (async () => {
-                    try {
-                      const exported = await api.exportFlow(id);
-                      const base = (name.trim() || id).replace(/[\\/:*?"<>|]+/g, "_");
-                      const blob = new Blob([JSON.stringify(exported, null, 2)], {
-                        type: "application/json",
-                      });
-                      const url = URL.createObjectURL(blob);
-                      const link = document.createElement("a");
-                      link.href = url;
-                      link.download = `${base}.json`;
-                      link.click();
-                      URL.revokeObjectURL(url);
-                    } catch (e) {
-                      setError(
-                        t("flowEditor.exportFlowFailed", {
-                          message: e instanceof ApiError ? e.message : String(e),
-                        }),
-                      );
-                    }
-                  })();
-                }}
-                title={t("flowEditor.exportFlowTitle")}
-              >
-                {t("flowEditor.exportFlow")}
-              </button>
             </div>
           )}
         </div>
         <div className="flex shrink-0 gap-2">
+          {!isNew && id && (
+            <button
+              type="button"
+              className="btn-outline"
+              onClick={() => {
+                downloadFlowExport(id, name).catch((e) =>
+                  setError(
+                    t("flowEditor.exportFlowFailed", {
+                      message: e instanceof ApiError ? e.message : String(e),
+                    }),
+                  ),
+                );
+              }}
+              disabled={submitting || deleting}
+              title={t("flowEditor.exportFlowTitle")}
+            >
+              {t("flowEditor.exportFlow")}
+            </button>
+          )}
           <button
             className="btn-outline"
             onClick={() => {

@@ -210,6 +210,8 @@ const en = {
     searchEmptyHint: "Try a different keyword.",
     new: "New Flow",
     importButton: "Import Flow",
+    exportButton: "Export",
+    exportTitle: "Download this Flow as JSON (import it elsewhere with \"Import Flow\")",
     importModal: {
       title: "Import Flow",
       hint: "Pick one or more local Flow JSON files. Each import creates a new Flow and you stay on this list; missing or malformed fields are imported as empty — complete them in the editor and save.",

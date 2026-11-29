@@ -210,6 +210,8 @@ const zh = {
     searchEmptyHint: "请尝试其他关键词。",
     new: "新建 Flow",
     importButton: "导入 Flow",
+    exportButton: "导出",
+    exportTitle: "下载这个 Flow 的 JSON 文件（可在其他实例「导入 Flow」）",
     importModal: {
       title: "导入 Flow",
       hint: "选择本地的 Flow JSON 文件（可多选）。导入后会新建 Flow 并留在列表中；缺少或格式不正确的字段会按空导入，进入编辑界面补全后再保存。",
