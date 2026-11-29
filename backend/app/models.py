@@ -753,6 +753,25 @@ class FlowSpec(_ApiBase):
                 task.timeout_seconds = 0
         return self
 
+    @model_validator(mode="after")
+    def _remote_flow_tasks_carry_no_brief(self) -> FlowSpec:
+        # A remote Flow runs on its own goal and task descriptions. Text written
+        # on the delegating node would be instructions injected into somebody
+        # else's Flow, so a remote_csflow task never carries a description or
+        # an output-summary requirement — whatever an older spec / import holds.
+        remote_ids = {
+            a.id
+            for a in self.agents
+            if a.kind == AgentKind.external
+            and a.external is not None
+            and a.external.channel == ExternalChannel.remote_csflow
+        }
+        for task in self.tasks:
+            if task.owner_agent_id in remote_ids:
+                task.description = ""
+                task.output_summary_requirement = None
+        return self
+
 
 class PendingMerge(_ApiBase):
     """Per-agent merge waiting for user review (manual mode)."""

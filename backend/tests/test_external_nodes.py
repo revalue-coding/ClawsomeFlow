@@ -312,10 +312,7 @@ def test_build_external_task_text_has_no_clawteam_protocol() -> None:
 
 
 def test_build_external_task_text_zh_and_notify_brief() -> None:
-    from app.scheduler.prompts import (
-        build_delegate_runtime_prompt,
-        build_external_notify_brief,
-    )
+    from app.scheduler.prompts import build_external_notify_brief
 
     zh = build_external_task_text(_ctx(), lang="zh")
     assert "ClawsomeFlow 外部任务" in zh
@@ -375,11 +372,6 @@ def test_build_external_task_text_zh_and_notify_brief() -> None:
     assert "上游: 结论摘要" in noisy
     assert "回执附件" not in noisy
     assert "/tmp/x" not in noisy
-    assert build_delegate_runtime_prompt({
-        "subject": "整合",
-        "description": "汇总前序结果",
-        "outputRequirement": "可执行方案",
-    }).startswith("整合")
 
 
 def test_build_external_task_text_webhook_includes_remote_notes() -> None:
@@ -1177,8 +1169,8 @@ def test_dispatch_remote_csflow_forwards_configured_inputs(
     assert captured["headers"] == {"Authorization": "Bearer sec-123"}
     body = captured["json"]
     assert body["flowId"] == "flow-abc"
-    # Slim brief from package fields — not the full external task sheet.
-    assert body["runtimePrompt"] == "s"
+    # No instructions travel with a delegation — only the declared params.
+    assert "runtimePrompt" not in body
     assert body["inputs"] == {"需求描述": "抓取周报", "目标目录": "/data"}
     # The origin never tells the peer how to reach it: it polls the peer instead.
     assert "callbackUrl" not in body and "callbackToken" not in body

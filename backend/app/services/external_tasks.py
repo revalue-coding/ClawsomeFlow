@@ -63,8 +63,13 @@ re-dispatches with a FRESH token. Status vocabulary is matched tolerantly
 
     POST {peer}/api/external/delegate
     Authorization: Bearer <pair-secret>
-    {"flowId", "runtimePrompt"?, "inputs"?, "sourceRunId"?, "sourceTaskId"?}
+    {"flowId", "inputs"?, "sourceRunId"?, "sourceTaskId"?}
     → 202 {"id": <remoteRunId>, "status", "teamName"}
+
+    No instructions are sent: the peer runs the Flow on its own goal and task
+    descriptions. ``inputs`` may only fill the peer Flow's declared param
+    fields — the peer drops any other key, and ignores a legacy origin's
+    ``runtimePrompt``.
 
 **D. Delegated run result** — origin polls peer (same B2 rhythm)::
 
@@ -806,8 +811,6 @@ async def _post_delegate(
     """Delegate the task to a remote ClawsomeFlow; returns the remote run id."""
     import httpx
 
-    from app.scheduler.prompts import build_delegate_runtime_prompt
-
     ref = (ext.pair_token_ref or "").strip()
     secret = (getattr(cfg, "external_remote_targets", None) or {}).get(ref)
     if not secret:
@@ -815,14 +818,12 @@ async def _post_delegate(
             f"pair_token_ref {ref!r} not found in config.external_remote_targets"
         )
     url = f"{str(ext.base_url).rstrip('/')}/api/external/delegate"
-    # Slim origin brief only — never the full external task sheet (that used
-    # to nest into every peer task description and blow up webhook text).
-    runtime_prompt = build_delegate_runtime_prompt(outbound_package)
-    # No callback fields: the origin polls the peer for the delegated run's
-    # result, so the origin needs no inbound reachability of its own.
+    # No instructions travel with a delegation: the remote Flow runs on its own
+    # goal and task descriptions, and only its declared param fields are filled.
+    # No callback fields either: the origin polls the peer for the delegated
+    # run's result, so the origin needs no inbound reachability of its own.
     body = {
         "flowId": ext.flow_id,
-        "runtimePrompt": runtime_prompt or None,
         "sourceRunId": outbound_package["runId"],
         "sourceTaskId": outbound_package["taskId"],
     }

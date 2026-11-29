@@ -483,6 +483,7 @@ const zh = {
       outputSummaryHintSummary: "（可选）",
       outputSummaryPlaceholder: "例如：必须包含「数据来源 / 处理记录数 / 输出文件路径 / 关键质量指标 / 异常说明」",
       outputSummaryPlaceholderSummary: "告诉 leader 应该如何向你汇报（例如：以中文 Markdown 输出，先给总结再给逐项详情）",
+      remoteFlowNoBrief: "远程 Flow 按它自己的总体目标和各节点说明执行，委托时只填写它声明的参数字段，不附带任何额外说明或输出要求。",
       summaryDescriptionHint: "该说明将作为 dispatch Prompt 中 \"## Task\" 区块下发给 leader。",
       ownerSource: "节点执行者 *",
       ownerSourceLocal: "本地Agent",

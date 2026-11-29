@@ -43,7 +43,7 @@ from pydantic.alias_generators import to_camel
 
 from app.api.errors import ApiError
 from app.config import load_config
-from app.flow_import import ensure_flow_runnable
+from app.flow_import import ensure_flow_runnable, spec_param_fields
 from app.logging_setup import get_logger
 from app.models import (
     TERMINAL_RUN_STATUSES,
@@ -570,6 +570,9 @@ async def reply_submit(
 class DelegatePayload(_CamelModel):
     flow_id: str
     inputs: dict[str, Any] | None = None
+    # Sent by older origins as instructions for this Flow. Accepted so they keep
+    # working, but never used: a delegated run follows only this Flow's own goal
+    # and task descriptions.
     runtime_prompt: str | None = None
     # v1 origins pushed their address here so we could POST the result back.
     # v2 origins poll ``GET /delegated-runs/{id}`` instead and send neither —
@@ -637,20 +640,22 @@ async def delegate_flow(
 
     ensure_flow_runnable(flow)
 
-    # Delegated runs are unattended like MCP triggers, but the origin brief
-    # is attached ONLY to the Flow description (once). Injecting it into every
-    # task description nested full external sheets and bloated peer webhooks.
-    from app.api.runs import (
-        _normalize_runtime_prompt,
-        _prepend_runtime_prompt,
-        _runtime_prompt_from_inputs,
-    )
+    # Delegated runs are unattended like MCP triggers. The caller is another
+    # instance, so nothing it sends may act as instructions: the run follows
+    # this Flow's own goal and task descriptions, and ``inputs`` may only fill
+    # the param fields this Flow declares (other keys — including the internal
+    # ``_csflow_*`` run markers — are dropped).
     from app.models import _new_id
     from app.scheduler.engine import get_scheduler
     from app.scheduler.naming import team_name_for_run
 
     run_id = _new_id("run")
-    run_inputs: dict[str, Any] = dict(payload.inputs or {})
+    declared = set(spec_param_fields(flow.spec))
+    run_inputs: dict[str, Any] = {
+        str(k): str(v)
+        for k, v in (payload.inputs or {}).items()
+        if str(k) in declared and isinstance(v, (str, int, float, bool))
+    }
     run_inputs[UNATTENDED_KEY] = "true"
     # Ownership record for the polling endpoint (and plain observability).
     run_inputs[DELEGATE_ORIGIN_KEY] = json.dumps({
@@ -677,18 +682,11 @@ async def delegate_flow(
     )
     saved = storage.run_create(run)
 
-    runtime_prompt = _normalize_runtime_prompt(payload.runtime_prompt)
-    if runtime_prompt is None:
-        runtime_prompt = _runtime_prompt_from_inputs(payload.inputs or {})
     spec = FlowSpec.model_validate(flow.spec)
-    flow_description = (
-        _prepend_runtime_prompt(flow.description, runtime_prompt)
-        if runtime_prompt else flow.description
-    )
     sched = get_scheduler()
     sched.start_run(
         run=saved, spec=spec, flow=flow,
-        flow_description=flow_description,
+        flow_description=flow.description,
         storage=storage,
     )
     logger.info(

@@ -488,6 +488,7 @@ const en = {
       outputSummaryHintSummary: "(optional)",
       outputSummaryPlaceholder: "e.g. must include source / row count processed / output file path / key quality metric / failure notes",
       outputSummaryPlaceholderSummary: "Tell the leader how to report back to you (e.g. Markdown in English; lead with a one-paragraph TL;DR, then itemised details)",
+      remoteFlowNoBrief: "A remote Flow runs on its own overall goal and node instructions. Delegating only fills the param fields it declares — no extra instructions or output requirements are sent.",
       summaryDescriptionHint: "This description is embedded into the leader's dispatch prompt under \"## Task\".",
       ownerSource: "Node executor *",
       ownerSourceLocal: "Local agent",

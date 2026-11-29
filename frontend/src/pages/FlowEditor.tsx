@@ -4104,57 +4104,65 @@ function TaskFormBody({
             : t("flowEditor.taskFields.dependsOnHint")}
         </div>
       </div>
-      <div className="md:col-span-2">
-        <label className="label">{t("flowEditor.taskFields.description")}</label>
-        {runInputFields.length > 0 && (
-          <div className="text-xs text-ink-600 bg-brand-50/60 border border-brand-100 rounded-md px-2.5 py-2 mb-2">
-            <span>{t("flowEditor.taskFields.paramFieldsHintPrefix")}</span>
-            <span className="mt-1 inline-flex flex-wrap gap-1.5">
-              {runInputFields.map((field) => (
-                <span
-                  key={field}
-                  className="inline-flex items-center rounded-full border border-blue-300 bg-blue-50 px-2 py-0.5 text-xs font-medium text-blue-800"
-                >
-                  {field}
-                </span>
-              ))}
+      {isRemoteFlowRow(row) ? (
+        <div className="md:col-span-2 rounded-md border border-ink-200 bg-ink-50 px-3 py-2 text-xs leading-relaxed text-ink-600">
+          {t("flowEditor.taskFields.remoteFlowNoBrief")}
+        </div>
+      ) : (
+        <>
+        <div className="md:col-span-2">
+          <label className="label">{t("flowEditor.taskFields.description")}</label>
+          {runInputFields.length > 0 && (
+            <div className="text-xs text-ink-600 bg-brand-50/60 border border-brand-100 rounded-md px-2.5 py-2 mb-2">
+              <span>{t("flowEditor.taskFields.paramFieldsHintPrefix")}</span>
+              <span className="mt-1 inline-flex flex-wrap gap-1.5">
+                {runInputFields.map((field) => (
+                  <span
+                    key={field}
+                    className="inline-flex items-center rounded-full border border-blue-300 bg-blue-50 px-2 py-0.5 text-xs font-medium text-blue-800"
+                  >
+                    {field}
+                  </span>
+                ))}
+              </span>
+            </div>
+          )}
+          <textarea
+            className="textarea h-24"
+            placeholder={t("flowEditor.taskFields.descriptionPlaceholder")}
+            value={row.description}
+            readOnly={readOnly}
+            onChange={(e) => onChange({ description: e.target.value })}
+          />
+          {isSummary && (
+            <div className="text-xs text-ink-500 mt-1">
+              {t("flowEditor.taskFields.summaryDescriptionHint")}
+            </div>
+          )}
+        </div>
+        <div className="md:col-span-2">
+          <label className="label">
+            {t("flowEditor.taskFields.outputSummary")}{" "}
+            <span className="text-ink-500 text-xs">
+              {isSummary
+                ? t("flowEditor.taskFields.outputSummaryHintSummary")
+                : t("flowEditor.taskFields.outputSummaryHint")}
             </span>
-          </div>
-        )}
-        <textarea
-          className="textarea h-24"
-          placeholder={t("flowEditor.taskFields.descriptionPlaceholder")}
-          value={row.description}
-          readOnly={readOnly}
-          onChange={(e) => onChange({ description: e.target.value })}
-        />
-        {isSummary && (
-          <div className="text-xs text-ink-500 mt-1">
-            {t("flowEditor.taskFields.summaryDescriptionHint")}
-          </div>
-        )}
-      </div>
-      <div className="md:col-span-2">
-        <label className="label">
-          {t("flowEditor.taskFields.outputSummary")}{" "}
-          <span className="text-ink-500 text-xs">
-            {isSummary
-              ? t("flowEditor.taskFields.outputSummaryHintSummary")
-              : t("flowEditor.taskFields.outputSummaryHint")}
-          </span>
-        </label>
-        <textarea
-          className="textarea h-20"
-          placeholder={
-            isSummary
-              ? t("flowEditor.taskFields.outputSummaryPlaceholderSummary")
-              : t("flowEditor.taskFields.outputSummaryPlaceholder")
-          }
-          value={row.outputSummaryRequirement}
-          readOnly={readOnly}
-          onChange={(e) => onChange({ outputSummaryRequirement: e.target.value })}
-        />
-      </div>
+          </label>
+          <textarea
+            className="textarea h-20"
+            placeholder={
+              isSummary
+                ? t("flowEditor.taskFields.outputSummaryPlaceholderSummary")
+                : t("flowEditor.taskFields.outputSummaryPlaceholder")
+            }
+            value={row.outputSummaryRequirement}
+            readOnly={readOnly}
+            onChange={(e) => onChange({ outputSummaryRequirement: e.target.value })}
+          />
+        </div>
+        </>
+      )}
 
       {/* Owner picker */}
       <div>
@@ -5462,8 +5470,9 @@ function validate(
       issues.push({ rowKey: r.rowKey, message: messages.subjectRequired });
     }
     // Description must contain an instruction body — without one the
-    // worker / leader dispatch prompt has nothing to act on.
-    if (!r.description.trim()) {
+    // worker / leader dispatch prompt has nothing to act on. A remote Flow
+    // node carries none (the remote Flow follows its own instructions).
+    if (!isRemoteFlowRow(r) && !r.description.trim()) {
       issues.push({
         rowKey: r.rowKey,
         message: messages.descriptionRequired(subjectLabel),
@@ -5695,6 +5704,12 @@ function detectTaskCycle(rows: TaskRow[]): string[] {
  *  /api/flows/remote-targets (would overwrite the real secret). */
 const REMOTE_CALL_INFO_SECRET_PLACEHOLDER =
   "(已注册，如需更新请粘贴新的调用信息)";
+
+/** A remote ClawsomeFlow node runs another Flow on that Flow's own goal and
+ *  node instructions, so it takes no description / output-summary text. */
+function isRemoteFlowRow(row: Pick<TaskRow, "ownerKind" | "externalChannel">): boolean {
+  return row.ownerKind === "external" && row.externalChannel === "remote_csflow";
+}
 
 function remoteCsflowConfigured(row: TaskRow): boolean {
   return !!(
@@ -6043,8 +6058,10 @@ function rowsToSpec(
     id: r.id.trim(),
     ownerAgentId: r.ownerId.trim(),
     subject: r.subject.trim(),
-    description: r.description,
-    outputSummaryRequirement: r.outputSummaryRequirement.trim() || null,
+    description: isRemoteFlowRow(r) ? "" : r.description,
+    outputSummaryRequirement: isRemoteFlowRow(r)
+      ? null
+      : r.outputSummaryRequirement.trim() || null,
     requiresHumanCheckpoint: !r.isLeaderSummary && !!r.requiresHumanCheckpoint,
     // Developer-mode per-task auto-merge (default true). OpenClaw is forced
     // on; external nodes have no worktree so the flag is meaningless — keep

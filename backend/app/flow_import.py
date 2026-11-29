@@ -28,6 +28,7 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from app.models import (
     AgentKind,
+    ExternalChannel,
     ExternalNodeConfig,
     Flow,
     FlowAgent,
@@ -396,3 +397,24 @@ def strict_spec_or_none(spec: dict[str, Any]) -> FlowSpec | None:
         return FlowSpec.model_validate(spec)
     except (ValidationError, ValueError, TypeError):
         return None
+
+
+def remote_flow_task_ids(spec: dict[str, Any]) -> set[str]:
+    """Task ids owned by remote_csflow nodes in a sanitised spec."""
+    remote_agents = {
+        a["id"]
+        for a in spec.get("agents") or []
+        if a.get("kind") == AgentKind.external.value
+        and (a.get("external") or {}).get("channel") == ExternalChannel.remote_csflow.value
+    }
+    return {t["id"] for t in spec.get("tasks") or [] if t.get("owner_agent_id") in remote_agents}
+
+
+def drop_remote_flow_briefs(spec: dict[str, Any]) -> dict[str, Any]:
+    """Same rule as ``FlowSpec`` applies on parse, for specs that may not parse."""
+    remote = remote_flow_task_ids(spec)
+    for task in spec.get("tasks") or []:
+        if task.get("id") in remote:
+            task["description"] = ""
+            task.pop("output_summary_requirement", None)
+    return spec

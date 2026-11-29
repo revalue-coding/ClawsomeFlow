@@ -1179,25 +1179,6 @@ def build_external_notify_brief(
     return "\n".join(lines_en).strip()
 
 
-def build_delegate_runtime_prompt(package: dict[str, object]) -> str:
-    """Slim origin brief for a remote_csflow peer (not the full task sheet).
-
-    Injecting the full external sheet as ``runtimePrompt`` nested it into every
-    peer task description and produced duplicated webhook noise.
-    """
-    subject = str(package.get("subject") or "").strip()
-    description = str(package.get("description") or "").strip()
-    requirement = str(package.get("outputRequirement") or "").strip()
-    parts: list[str] = []
-    if subject:
-        parts.append(subject)
-    if description:
-        parts.append(description)
-    if requirement:
-        parts.append(f"Output requirement: {requirement}")
-    return "\n\n".join(parts).strip()
-
-
 def _remote_param_report_block_external(
     ctx: DispatchContext, *, lang: str = "en",
 ) -> str:
@@ -1352,7 +1333,6 @@ __all__ = [
     "WEBHOOK_REMOTE_NOTES_ZH",
     "WorkerReport",
     "build_external_task_package",
-    "build_delegate_runtime_prompt",
     "build_external_notify_brief",
     "build_external_task_text",
     "build_leader_dispatch",

@@ -30,6 +30,7 @@ from app.flow_import import (
     ImportCandidate,
     candidates_from_document,
     clear_incomplete_marker,
+    drop_remote_flow_briefs,
     is_flow_incomplete,
     lenient_spec,
     spec_param_fields,
@@ -853,7 +854,7 @@ def _create_imported_flow(
     A Flow that passes the same checks as an editor save is stored normally;
     anything else is stored as sanitised and marked incomplete.
     """
-    spec_dict = candidate.spec
+    spec_dict = drop_remote_flow_briefs(candidate.spec)
     strict = strict_spec_or_none(spec_dict)
     complete = False
     if strict is not None and candidate.name.strip() and candidate.description.strip():
