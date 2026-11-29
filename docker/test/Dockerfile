@@ -3,6 +3,9 @@
 # back to the source tree and never touches the live csflow service.
 FROM python:3.11-slim-bookworm
 
+# scripts/test-in-docker.sh prunes superseded copies of this image by label.
+LABEL csflow.test-image="1"
+
 ENV DEBIAN_FRONTEND=noninteractive \
     PIP_NO_CACHE_DIR=1 \
     PYTHONDONTWRITEBYTECODE=1
@@ -54,12 +57,19 @@ RUN git config --system init.defaultBranch main \
     && git config --system user.email "tests@clawsomeflow.local" \
     && git config --system user.name "ClawsomeFlow Tests"
 
+# Backend dependencies first, read from pyproject.toml alone: they change far
+# less often than the source, so this heavy layer stays cached and a source
+# change only rebuilds the layers below.
+COPY app/backend/pyproject.toml /tmp/csflow-deps/pyproject.toml
+RUN uv pip install --system -r /tmp/csflow-deps/pyproject.toml --extra dev
+
 # ClawsomeFlow source (read-only copy) + backend install.
 COPY app /app
 WORKDIR /app
-# Editable install so pytest imports the in-tree backend/app package. The
-# force-included frontend/dist is provided as a placeholder by the staging step.
-RUN uv pip install --system -e "/app/backend[dev]"
+# Editable install so pytest imports the in-tree backend/app package (deps are
+# already in place). The force-included frontend/dist is provided as a
+# placeholder by the staging step.
+RUN uv pip install --system --no-deps -e "/app/backend[dev]"
 
 COPY run-tests.sh /usr/local/bin/run-tests.sh
 RUN chmod +x /usr/local/bin/run-tests.sh

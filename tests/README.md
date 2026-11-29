@@ -13,7 +13,18 @@
 scripts/test-in-docker.sh                                       # 全量后端套件(L1,默认入口)
 scripts/test-in-docker.sh -q backend/tests/test_api_guard.py   # 子集(参数原样透传给 pytest)
 SKIP_BUILD=1 scripts/test-in-docker.sh                         # 复用已构建镜像,跳过重建
+CLEAN=1 scripts/test-in-docker.sh                              # 跑完删除镜像与构建缓存
 ```
+
+镜像保留策略:
+
+- 镜像(约 2GB)**默认跑完保留**,下次构建复用缓存层:系统包、Node + openclaw、clawteam、
+  后端依赖(只读 `backend/pyproject.toml`)都在缓存里,只改源码时只重建最后几层。
+- 缓存就是以往构建留下的无标签中间层,所以平时构建**什么都不删**。
+- 镜像超过 `CSFLOW_TEST_IMAGE_MAX_AGE_DAYS` 天(默认 7)时,先清掉旧的中间层(只清带
+  `csflow.test-image` 标签的,不碰机器上其他项目的镜像),再全量重建——基础镜像和依赖
+  不会长期不更新,缓存也最多积累约一周的构建。
+- 需要腾出磁盘时用 `CLEAN=1`,或手动 `docker rmi -f csflow-test:latest`。
 
 依赖与机制:
 
@@ -22,7 +33,7 @@ SKIP_BUILD=1 scripts/test-in-docker.sh                         # 复用已构建
 - 镜像内含:真实 **openclaw**(npm)+ 真实 **clawteam**(本地源码)+ `git` + `tmux`,
   以及 `claude`/`codex`/`hermes` 等**免认证假 CLI**——凡需登录/认证才能拿到正确
   反馈的地方(LLM 回合等)由假 CLI 返回固定回复闭环。
-- 每次运行会把**当前工作树只读复制**进镜像(重型依赖层走缓存),改完代码直接重跑
+- 每次运行会把**当前工作树只读复制**进镜像(重型依赖层走缓存,见上面的保留策略),改完代码直接重跑
   即可,无需手动同步;构建是只读复制,**绝不回写源码**。
 - 与本地分支/发版互不影响:容器跑的是某一刻的源码快照,跑测试期间切分支、改源码、
   发版都不影响运行中的容器,容器也绝不改你的工作树(只需避免在开头几秒的 rsync 暂存

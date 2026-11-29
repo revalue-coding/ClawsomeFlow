@@ -11,18 +11,24 @@
 # Usage:
 #   scripts/test-in-docker.sh                       # L1 backend suite (default)
 #   scripts/test-in-docker.sh -q backend/tests/test_api_guard.py   # subset (args -> pytest)
-#   SKIP_BUILD=1 scripts/test-in-docker.sh ...      # reuse the existing image
-#   KEEP_IMAGE=1 scripts/test-in-docker.sh ...      # keep the image after the run
+#   SKIP_BUILD=1 scripts/test-in-docker.sh ...      # reuse the image as is (no rebuild)
+#   CLEAN=1 scripts/test-in-docker.sh ...           # remove the image after the run
 #
-# The test image is ~2GB; by default it is REMOVED once the run finishes so
-# repeated runs never pile up layers in the container store. Pair KEEP_IMAGE=1
-# with SKIP_BUILD=1 when iterating on a test locally, then drop KEEP_IMAGE on the
-# final run to leave the host clean.
+# Image retention: the ~2GB image is KEPT between runs. Its heavy layers (system
+# packages, Node + openclaw, clawteam, backend dependencies) stay cached, so a
+# source-only change rebuilds just the last layers. The cache is the untagged
+# intermediate images of earlier builds, so ordinary builds delete nothing.
+# Once the image is older than CSFLOW_TEST_IMAGE_MAX_AGE_DAYS the leftover
+# layers are pruned (only images labelled csflow.test-image — never another
+# project's) and the image is rebuilt from scratch, which keeps the base image
+# and dependencies fresh and bounds the cache to about a week of builds.
+# CLEAN=1 removes the image and its whole build cache.
 #
 # Env:
 #   CLAWTEAM_SRC   Path to the local ClawTeam checkout (clawteam is not on PyPI).
 #                  Default: a sibling "ClawTeam" dir next to this repo.
 #   CSFLOW_TEST_IMAGE  Image tag (default: csflow-test:latest).
+#   CSFLOW_TEST_IMAGE_MAX_AGE_DAYS  Full rebuild once the image is this old (default: 7).
 #   CSFLOW_TEST_NODE_VERSION  Node linux-x64 tarball pin (default: 22.23.2).
 set -euo pipefail
 
@@ -120,6 +126,27 @@ if [[ ! -f "$CLAWTEAM_SRC/pyproject.toml" ]]; then
   exit 2
 fi
 
+# Untagged test-image layers: earlier builds' cache and superseded copies.
+# Label-scoped, so another project's images on a shared host are never touched.
+prune_stale_test_images() {
+  $DOCKER image prune -f --filter "label=csflow.test-image=1" >/dev/null 2>&1 || true
+}
+
+# Extra `docker build` flags: once the cached image is too old, drop the old
+# layers and rebuild from scratch.
+age_rebuild_flags() {
+  local max_days="${CSFLOW_TEST_IMAGE_MAX_AGE_DAYS:-7}" created created_s
+  created="$($DOCKER image inspect -f '{{.Created}}' "$IMAGE" 2>/dev/null || true)"
+  [[ -n "$created" ]] || return 0
+  created_s="$(date -d "$created" +%s 2>/dev/null || true)"
+  [[ -n "$created_s" ]] || return 0
+  if (( ( $(date +%s) - created_s ) / 86400 >= max_days )); then
+    echo "Test image is older than ${max_days} days: rebuilding from scratch." >&2
+    prune_stale_test_images
+    echo "--pull --no-cache"
+  fi
+}
+
 if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
   CTX="$(mktemp -d)"
   trap 'rm -rf "$CTX"' EXIT
@@ -152,16 +179,16 @@ if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
   if [[ "$(uname -s)" == "Linux" ]]; then
     BUILD_OPTS+=(--network host)
   fi
-  $DOCKER build "${BUILD_OPTS[@]}" -t "$IMAGE" "$CTX"
+  # shellcheck disable=SC2046  # word-split the optional flags on purpose
+  $DOCKER build "${BUILD_OPTS[@]}" $(age_rebuild_flags) -t "$IMAGE" "$CTX"
 fi
 
 status=0
 $DOCKER run --rm "$IMAGE" "$@" || status=$?
 
-if [[ "${KEEP_IMAGE:-0}" != "1" ]]; then
+if [[ "${CLEAN:-0}" == "1" ]]; then
   $DOCKER rmi -f "$IMAGE" >/dev/null 2>&1 || true
-  # Dangling-only: never touch another project's tagged images on a shared host.
-  $DOCKER image prune -f >/dev/null 2>&1 || true
+  prune_stale_test_images
   $DOCKER builder prune -f >/dev/null 2>&1 || true
 fi
 
