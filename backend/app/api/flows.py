@@ -16,7 +16,7 @@ on success. Mismatch returns ``409 VERSION_CONFLICT``.
 from __future__ import annotations
 
 from pathlib import PurePosixPath
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Body, Depends, Path, Query
 from pydantic import BaseModel, ConfigDict, Field
@@ -33,8 +33,10 @@ from app.flow_import import (
     drop_remote_flow_briefs,
     is_flow_incomplete,
     lenient_spec,
+    merge_for_overwrite,
     spec_param_fields,
     strict_spec_or_none,
+    unique_flow_name,
 )
 from app.flow_modes import flow_mode
 from app.logging_setup import get_logger
@@ -231,20 +233,36 @@ class FlowLenientImportPayload(_CamelModel):
     document: Any = None
     #: Used as the name of an imported Flow that carries none (the file name).
     fallback_name: str = ""
+    #: What to do when an imported Flow has the name of an existing Flow:
+    #: ``ask`` — import nothing and report the clashes in ``conflicts``;
+    #: ``rename`` — import as ``名称（2）`` (``（3）``…);
+    #: ``overwrite`` — update the existing Flow, keeping the execution
+    #: settings the import does not fill in (``flow_import.merge_for_overwrite``).
+    on_conflict: Literal["ask", "rename", "overwrite"] = "ask"
 
 
 class FlowLenientImportItem(_CamelModel):
     id: str
     name: str
+    #: ``created`` | ``overwritten``.
+    action: str = "created"
     #: True when the Flow still needs to be completed in the editor.
     incomplete: bool
     warnings: list[FlowSaveWarning] = Field(default_factory=list)
 
 
+class FlowImportConflict(_CamelModel):
+    name: str
+    existing_id: str
+
+
 class FlowLenientImportResponse(_CamelModel):
     results: list[FlowLenientImportItem]
     created: int = 0
+    overwritten: int = 0
     incomplete: int = 0
+    #: Only with ``onConflict=ask``: the names that clash; nothing was imported.
+    conflicts: list[FlowImportConflict] = Field(default_factory=list)
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -843,39 +861,51 @@ def import_flows(
     )
 
 
-def _create_imported_flow(
-    candidate: ImportCandidate,
+def _evaluate_import(
+    spec_dict: dict[str, Any],
     *,
-    user: str,
+    name: str,
+    description: str,
     storage: StorageBackend,
-) -> FlowLenientImportItem:
-    """Store one imported Flow as a NEW Flow (never overwrites an existing one).
+) -> tuple[dict[str, Any], bool, FlowSpec | None]:
+    """``(stored_spec, complete, strict_spec)`` for an imported spec.
 
-    A Flow that passes the same checks as an editor save is stored normally;
+    A spec that passes the same checks as an editor save is stored normally;
     anything else is stored as sanitised and marked incomplete.
     """
-    spec_dict = drop_remote_flow_briefs(candidate.spec)
+    spec_dict = drop_remote_flow_briefs(spec_dict)
     strict = strict_spec_or_none(spec_dict)
     complete = False
-    if strict is not None and candidate.name.strip() and candidate.description.strip():
+    if strict is not None and name.strip() and description.strip():
         try:
             validate_flow_against_db(strict, storage)
             complete = True
         except Exception:  # any failed check just means "finish it in the editor"
             complete = False
     if complete and strict is not None:
-        stored = clear_incomplete_marker(strict).model_dump(mode="json", by_alias=False)
-    else:
-        variables = dict(spec_dict.get("variables") or {})
-        variables[INCOMPLETE_VAR] = "true"
-        stored = {**spec_dict, "variables": variables}
+        return clear_incomplete_marker(strict).model_dump(mode="json", by_alias=False), True, strict
+    variables = dict(spec_dict.get("variables") or {})
+    variables[INCOMPLETE_VAR] = "true"
+    return {**spec_dict, "variables": variables}, False, None
 
+
+def _create_imported_flow(
+    candidate: ImportCandidate,
+    *,
+    name: str,
+    user: str,
+    storage: StorageBackend,
+) -> FlowLenientImportItem:
+    """Store one imported Flow as a NEW Flow."""
+    stored, complete, strict = _evaluate_import(
+        candidate.spec, name=name, description=candidate.description, storage=storage,
+    )
     # Keep the file's Flow id when it is free (remote nodes on other instances
     # may reference it); otherwise mint a new one.
     keep_id = bool(candidate.flow_id) and storage.flow_get(candidate.flow_id) is None
     for attempt in range(2):
         fields: dict[str, Any] = {
-            "name": candidate.name,
+            "name": name,
             "description": candidate.description,
             "cleanup_team_on_finish": True,
             "owner_user": user,
@@ -889,9 +919,101 @@ def _create_imported_flow(
         except IntegrityError:
             if attempt == 1 or not keep_id:
                 raise
-    warnings = _collect_flow_save_warnings(strict) if complete and strict is not None else []
+    warnings = _collect_flow_save_warnings(strict) if strict is not None else []
     return FlowLenientImportItem(
-        id=saved.id, name=saved.name, incomplete=not complete, warnings=warnings,
+        id=saved.id, name=saved.name, action="created",
+        incomplete=not complete, warnings=warnings,
+    )
+
+
+def _overwrite_with_import(
+    existing: Flow,
+    candidate: ImportCandidate,
+    *,
+    storage: StorageBackend,
+) -> FlowLenientImportItem:
+    """Import ``candidate`` over ``existing`` (same name), keeping the
+    execution settings the import does not fill in."""
+    existing = storage.flow_get(existing.id) or existing
+    description = (
+        candidate.description if candidate.description.strip() else existing.description
+    )
+    stored, complete, strict = _evaluate_import(
+        merge_for_overwrite(existing.spec, candidate.spec),
+        name=existing.name, description=description, storage=storage,
+    )
+    existing.description = description
+    existing.cleanup_team_on_finish = True
+    existing.spec = stored
+    updated = storage.flow_update(existing, expected_version=existing.version)
+    warnings = _collect_flow_save_warnings(strict) if strict is not None else []
+    return FlowLenientImportItem(
+        id=updated.id, name=updated.name, action="overwritten",
+        incomplete=not complete, warnings=warnings,
+    )
+
+
+def _flows_by_name(storage: StorageBackend, user: str) -> dict[str, Flow]:
+    """The user's Flows by name; on duplicates the most recently updated wins."""
+    out: dict[str, Flow] = {}
+    offset = 0
+    while True:
+        flows, total = storage.flow_list(owner_user=user, q=None, limit=200, offset=offset)
+        for flow in flows:
+            prev = out.get(flow.name)
+            if prev is None or flow.updated_at > prev.updated_at:
+                out[flow.name] = flow
+        offset += len(flows)
+        if not flows or offset >= total:
+            return out
+
+
+def _store_candidates(
+    candidates: list[ImportCandidate],
+    *,
+    on_conflict: str,
+    user: str,
+    storage: StorageBackend,
+) -> FlowLenientImportResponse:
+    existing = _flows_by_name(storage, user)
+    if on_conflict == "ask":
+        clashes = [
+            FlowImportConflict(name=c.name, existing_id=existing[c.name].id)
+            for c in candidates if c.name in existing
+        ]
+        if clashes:
+            return FlowLenientImportResponse(results=[], conflicts=clashes)
+    if on_conflict == "overwrite":
+        for c in candidates:
+            target = existing.get(c.name)
+            if target is not None and storage.run_count_active_for_flow(target.id) > 0:
+                raise ApiError(
+                    "RUNS_IN_PROGRESS",
+                    f"flow {target.name!r} has active runs; cannot overwrite it",
+                    status_code=409,
+                )
+    results: list[FlowLenientImportItem] = []
+    taken = set(existing)
+    for c in candidates:
+        target = existing.get(c.name)
+        if on_conflict == "overwrite" and target is not None:
+            results.append(_overwrite_with_import(target, c, storage=storage))
+            continue
+        name = unique_flow_name(c.name, taken)
+        taken.add(name)
+        results.append(_create_imported_flow(c, name=name, user=user, storage=storage))
+    logger.info(
+        "flows_imported_lenient",
+        user=user, on_conflict=on_conflict,
+        created=sum(1 for r in results if r.action == "created"),
+        overwritten=sum(1 for r in results if r.action == "overwritten"),
+        incomplete=sum(1 for r in results if r.incomplete),
+    )
+    return FlowLenientImportResponse(
+        results=results,
+        created=sum(1 for r in results if r.action == "created"),
+        overwritten=sum(1 for r in results if r.action == "overwritten"),
+        incomplete=sum(1 for r in results if r.incomplete),
     )
 
 
@@ -903,29 +1025,21 @@ def import_flows_lenient(
 ) -> FlowLenientImportResponse:
     """WebUI "导入 Flow": create Flows from an uploaded JSON document.
 
-    Unlike ``/import`` (portable templates, strict, upsert by id) this always
-    creates new Flows and accepts incomplete ones: every field is checked on
-    its own and a mistyped value is imported as empty. Flows that cannot pass
-    the editor's save checks yet come back with ``incomplete=true`` and stay
-    unrunnable until they are completed and saved in the editor. Only a
-    document that contains no Flow at all is rejected
-    (``400 UNRECOGNIZED_FLOW_FILE``).
+    Unlike ``/import`` (portable templates, strict, upsert by id) this accepts
+    incomplete Flows: every field is checked on its own and a mistyped value
+    is imported as empty. Flows that cannot pass the editor's save checks yet
+    come back with ``incomplete=true`` and stay unrunnable until they are
+    completed and saved in the editor. Only a document that contains no Flow
+    at all is rejected (``400 UNRECOGNIZED_FLOW_FILE``).
+
+    Name clashes with existing Flows follow ``onConflict`` (ask by default:
+    nothing is imported and the clashes are returned in ``conflicts``).
     """
     candidates = candidates_from_document(
         payload.document, fallback_name=payload.fallback_name,
     )
-    results = [
-        _create_imported_flow(c, user=user, storage=storage) for c in candidates
-    ]
-    logger.info(
-        "flows_imported_lenient",
-        user=user, created=len(results),
-        incomplete=sum(1 for r in results if r.incomplete),
-    )
-    return FlowLenientImportResponse(
-        results=results,
-        created=len(results),
-        incomplete=sum(1 for r in results if r.incomplete),
+    return _store_candidates(
+        candidates, on_conflict=payload.on_conflict, user=user, storage=storage,
     )
 
 

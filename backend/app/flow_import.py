@@ -418,3 +418,156 @@ def drop_remote_flow_briefs(spec: dict[str, Any]) -> dict[str, Any]:
             task["description"] = ""
             task.pop("output_summary_requirement", None)
     return spec
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Same-name imports: rename or overwrite
+# ──────────────────────────────────────────────────────────────────────
+
+
+def unique_flow_name(base: str, taken: set[str]) -> str:
+    """``base`` if free, else ``base（2）``, ``base（3）``…"""
+    if base not in taken:
+        return base
+    n = 2
+    while f"{base}（{n}）" in taken:
+        n += 1
+    return f"{base}（{n}）"
+
+
+#: Execution settings a design file cannot express (hyFlow Studio has no field
+#: for them). On overwrite an imported value wins only when it is filled in;
+#: otherwise the existing Flow's value is kept.
+_KEEP_AGENT_FIELDS_SAME_KIND = (
+    "profile", "command", "custom_agent_ref", "resume_command", "merge_strategy",
+    "on_failure", "max_retries", "dispose_after_done", "is_temporary",
+)
+_KEEP_AGENT_FIELDS_WORKTREE = ("repo", "target_branch")
+_KEEP_TASK_FIELDS = ("dev_auto_merge", "dev_submit_pr", "timeout_seconds")
+_NO_WORKTREE_KINDS = {AgentKind.openclaw.value, AgentKind.external.value}
+
+
+def _unset(data: dict[str, Any], key: str) -> bool:
+    if key not in data or data[key] is None:
+        return True
+    value = data[key]
+    return isinstance(value, (str, list, dict)) and not value
+
+
+def _merge_agent(old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
+    out = dict(new)
+    old_kind, new_kind = old.get("kind"), new.get("kind")
+    if old_kind not in _NO_WORKTREE_KINDS and new_kind not in _NO_WORKTREE_KINDS:
+        for key in _KEEP_AGENT_FIELDS_WORKTREE:
+            if _unset(out, key) and not _unset(old, key):
+                out[key] = old[key]
+    if old_kind == new_kind:
+        for key in _KEEP_AGENT_FIELDS_SAME_KIND:
+            if _unset(out, key) and not _unset(old, key):
+                out[key] = old[key]
+    old_ext, new_ext = old.get("external"), new.get("external")
+    if (
+        isinstance(old_ext, dict) and isinstance(new_ext, dict)
+        and old_ext.get("channel") == new_ext.get("channel")
+    ):
+        # Same channel: keep the wiring (endpoint, remote base URL / Flow id /
+        # pairing ref / param values, reply + notification settings) and take
+        # whatever the import fills in on top.
+        merged = {k: v for k, v in old_ext.items() if not _unset(old_ext, k)}
+        merged.update({k: v for k, v in new_ext.items() if not _unset(new_ext, k)})
+        out["external"] = merged
+    return out
+
+
+def merge_for_overwrite(old_raw: Any, new_spec: dict[str, Any]) -> dict[str, Any]:
+    """Spec that results from importing ``new_spec`` over an existing Flow.
+
+    The import decides the structure — which steps exist, their titles,
+    instructions, dependencies, checkpoints, executor platforms — while the
+    execution settings a design cannot carry are kept from the existing Flow:
+    agent working directories / branches and platform settings, remote Flow
+    call configuration, webhook endpoints, human-node reply and notification
+    settings, developer-mode switches and timeouts, and Flow variables the
+    import does not set (notifications, modes, …).
+
+    Steps are matched by task id (the leader summary task matches the old
+    summary task whatever its id); an agent matched through its steps keeps
+    its existing id, so the bound OpenClaw / Hermes agent stays the same. A
+    step whose executor the import leaves empty keeps its old executor.
+    """
+    old = lenient_spec(old_raw, by_alias=False)
+    old_agents = {a["id"]: a for a in old.get("agents") or [] if a.get("id")}
+    old_tasks = {t["id"]: t for t in old.get("tasks") or [] if t.get("id")}
+    old_summary = next((t for t in old_tasks.values() if t.get("is_leader_summary")), None)
+
+    new_agents = {a["id"]: dict(a) for a in new_spec.get("agents") or []}
+    new_tasks = [dict(t) for t in new_spec.get("tasks") or []]
+
+    def old_task_for(task: dict[str, Any]) -> dict[str, Any] | None:
+        if task.get("is_leader_summary") and old_summary is not None:
+            return old_summary
+        match = old_tasks.get(task["id"])
+        return None if match is not None and match.get("is_leader_summary") else match
+
+    # New agent id → old agent id, learned from the steps they own.
+    rename: dict[str, str] = {}
+    claimed: set[str] = set()
+    for task in new_tasks:
+        prev = old_task_for(task)
+        new_owner, old_owner = task.get("owner_agent_id"), (prev or {}).get("owner_agent_id")
+        if (
+            new_owner in new_agents and old_owner in old_agents
+            and new_owner not in rename and old_owner not in claimed
+        ):
+            rename[new_owner] = old_owner
+            claimed.add(old_owner)
+    for agent_id in new_agents:
+        if agent_id not in rename and agent_id in old_agents and agent_id not in claimed:
+            rename[agent_id] = agent_id
+            claimed.add(agent_id)
+
+    agents: dict[str, dict[str, Any]] = {}
+    final_id: dict[str, str] = {}
+    for agent_id, agent in new_agents.items():
+        target = rename.get(agent_id)
+        if target is None:
+            final_id[agent_id] = agent_id
+            agents[agent_id] = agent
+            continue
+        merged = _merge_agent(old_agents[target], agent)
+        keep_old_id = target == agent_id or target not in new_agents
+        merged["id"] = target if keep_old_id else agent_id
+        final_id[agent_id] = merged["id"]
+        agents[merged["id"]] = merged
+
+    tasks: list[dict[str, Any]] = []
+    for task in new_tasks:
+        prev = old_task_for(task)
+        owner = task.get("owner_agent_id") or ""
+        if owner in final_id:
+            task["owner_agent_id"] = final_id[owner]
+        elif prev is not None and prev.get("owner_agent_id") in old_agents:
+            # The import names no usable executor: keep the old one.
+            kept = prev["owner_agent_id"]
+            task["owner_agent_id"] = kept
+            if kept not in agents:
+                agents[kept] = dict(old_agents[kept])
+        if prev is not None:
+            for key in _KEEP_TASK_FIELDS:
+                if _unset(task, key) and not _unset(prev, key):
+                    task[key] = prev[key]
+        tasks.append(task)
+
+    leader_ids = {t["owner_agent_id"] for t in tasks if t.get("is_leader_summary")}
+    for agent in agents.values():
+        agent["is_leader"] = agent["id"] in leader_ids
+
+    variables = {
+        k: v for k, v in (old.get("variables") or {}).items() if k != INCOMPLETE_VAR
+    }
+    variables.update(
+        {k: v for k, v in (new_spec.get("variables") or {}).items() if k != INCOMPLETE_VAR}
+    )
+    return drop_remote_flow_briefs(
+        {"agents": list(agents.values()), "tasks": tasks, "variables": variables}
+    )

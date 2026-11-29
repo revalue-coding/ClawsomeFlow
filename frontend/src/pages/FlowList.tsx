@@ -5,6 +5,8 @@ import { useTranslation } from "react-i18next";
 
 import {
   ApiError,
+  FlowImportConflictMode,
+  FlowImportResult,
   FlowSummary,
   FlowWebhookChannel,
   NOTIFY_WEBHOOK_FORMATS,
@@ -14,6 +16,7 @@ import { Card, EmptyState, ErrorBox, Loading, Modal } from "@/components/ui";
 import { FlowIcon, RunIcon } from "@/components/icons";
 import { getRunInputFields } from "@/lib/flowRuntime";
 import { useSessionBackedState } from "@/lib/sessionState";
+import { useDialog } from "@/components/dialog";
 
 const PAGE_SIZE = 10;
 
@@ -824,6 +827,7 @@ function LeaderCell({
  */
 function FlowImportButton({ onImported }: { onImported: (notice: string) => void }) {
   const { t } = useTranslation();
+  const { confirm } = useDialog();
   const [open, setOpen] = useState(false);
   const [files, setFiles] = useState<File[]>([]);
   const [busy, setBusy] = useState(false);
@@ -843,7 +847,28 @@ function FlowImportButton({ onImported }: { onImported: (notice: string) => void
     setErrors([]);
     const failures: string[] = [];
     let created = 0;
+    let overwritten = 0;
     let incomplete = 0;
+    // Ask first; on a same-name clash let the user pick overwrite or rename.
+    async function importOne(payload: {
+      document?: unknown;
+      fallbackName?: string;
+    }): Promise<FlowImportResult> {
+      const first = await api.importFlows({ ...payload, onConflict: "ask" });
+      if (first.conflicts.length === 0) return first;
+      const overwrite = await confirm(
+        t("flowList.importModal.conflictConfirm", {
+          names: first.conflicts.map((c) => `「${c.name}」`).join("、"),
+        }),
+        {
+          title: t("flowList.importModal.conflictTitle"),
+          okText: t("flowList.importModal.conflictOverwrite"),
+          cancelText: t("flowList.importModal.conflictRename"),
+        },
+      );
+      const mode: FlowImportConflictMode = overwrite ? "overwrite" : "rename";
+      return api.importFlows({ ...payload, onConflict: mode });
+    }
     for (const file of files) {
       let document: unknown;
       try {
@@ -853,11 +878,12 @@ function FlowImportButton({ onImported }: { onImported: (notice: string) => void
         continue;
       }
       try {
-        const out = await api.importFlows({
+        const out = await importOne({
           document,
           fallbackName: file.name.replace(/\.json$/i, ""),
         });
         created += out.created;
+        overwritten += out.overwritten;
         incomplete += out.incomplete;
       } catch (e) {
         failures.push(
@@ -869,11 +895,15 @@ function FlowImportButton({ onImported }: { onImported: (notice: string) => void
       }
     }
     setBusy(false);
-    if (created > 0) {
+    const total = created + overwritten;
+    if (total > 0) {
       onImported(
-        incomplete > 0
-          ? t("flowList.importModal.doneIncomplete", { count: created, incomplete })
-          : t("flowList.importModal.done", { count: created }),
+        (incomplete > 0
+          ? t("flowList.importModal.doneIncomplete", { count: total, incomplete })
+          : t("flowList.importModal.done", { count: total }))
+          + (overwritten > 0
+            ? t("flowList.importModal.doneOverwritten", { count: overwritten })
+            : ""),
       );
     }
     if (failures.length > 0) {

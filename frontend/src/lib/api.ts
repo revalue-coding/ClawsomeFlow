@@ -371,6 +371,7 @@ export interface FlowDetail extends FlowSummary {
 export interface FlowImportResultItem {
   id: string;
   name: string;
+  action: "created" | "overwritten";
   incomplete: boolean;
   warnings?: FlowSaveWarning[];
 }
@@ -378,8 +379,13 @@ export interface FlowImportResultItem {
 export interface FlowImportResult {
   results: FlowImportResultItem[];
   created: number;
+  overwritten: number;
   incomplete: number;
+  /** Only when onConflict="ask": same-name Flows found; nothing was imported. */
+  conflicts: { name: string; existingId: string }[];
 }
+
+export type FlowImportConflictMode = "ask" | "rename" | "overwrite";
 
 export interface FlowSaveWarning {
   code: string;
@@ -1194,7 +1200,11 @@ export const api = {
     request<FlowSaveResult>("PUT", `/api/flows/${id}`, payload),
   deleteFlow: (id: string) => request<void>("DELETE", `/api/flows/${id}`),
   /** WebUI "导入 Flow": always creates new Flows; incomplete ones allowed. */
-  importFlows: (payload: { document: unknown; fallbackName?: string }) =>
+  importFlows: (payload: {
+    document?: unknown;
+    fallbackName?: string;
+    onConflict?: FlowImportConflictMode;
+  }) =>
     request<FlowImportResult>("POST", "/api/flows/import-lenient", payload),
   /** Portable single-Flow export (the saved version on the server). */
   exportFlow: (id: string) =>

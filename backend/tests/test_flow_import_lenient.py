@@ -197,7 +197,9 @@ def test_flow_id_is_kept_when_free_and_replaced_when_taken(
 ) -> None:
     doc = {"id": "flow_portable", "name": "a", "description": "g", "spec": _spec(repo)}
     first = _import(client, doc)["results"][0]
-    second = _import(client, doc)["results"][0]
+    second = client.post(
+        "/api/flows/import-lenient", json={"document": doc, "onConflict": "rename"},
+    ).json()["results"][0]
     assert first["id"] == "flow_portable"
     assert second["id"] != "flow_portable"
     assert get_storage().flow_get("flow_portable").name == "a"
@@ -207,7 +209,9 @@ def test_collection_export_reimports_every_flow(client: TestClient, repo: str) -
     _import(client, {"name": "one", "description": "g", "spec": _spec(repo)})
     _import(client, {"name": "two", "description": "", "spec": _spec(repo)})
     bundle = client.get("/api/flows/export").json()
-    out = _import(client, bundle)
+    out = client.post(
+        "/api/flows/import-lenient", json={"document": bundle, "onConflict": "rename"},
+    ).json()
     assert out["created"] == 2
     assert out["incomplete"] == 1
 
@@ -254,3 +258,132 @@ def test_remote_flow_task_brief_is_dropped_on_import(client: TestClient, repo: s
     task = next(t for t in stored["tasks"] if t["id"] == "t1")
     assert task["description"] == ""
     assert "output_summary_requirement" not in task
+
+
+# ── same-name imports ──────────────────────────────────────────────────
+
+
+def _import_mode(client: TestClient, document: object, mode: str) -> dict:
+    r = client.post(
+        "/api/flows/import-lenient", json={"document": document, "onConflict": mode},
+    )
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def _names(client: TestClient) -> list[str]:
+    return sorted(f["name"] for f in client.get("/api/flows").json()["items"])
+
+
+def test_same_name_is_reported_first_and_nothing_is_imported(
+    client: TestClient, repo: str,
+) -> None:
+    first = _import(client, {"name": "订单", "description": "g", "spec": _spec(repo)})
+    out = _import(client, {"name": "订单", "description": "g", "spec": _spec(repo)})
+    assert out["created"] == 0 and out["results"] == []
+    assert out["conflicts"] == [{"name": "订单", "existingId": first["results"][0]["id"]}]
+    assert _names(client) == ["订单"]
+
+
+def test_not_overwriting_saves_as_name_2_then_3(client: TestClient, repo: str) -> None:
+    doc = {"name": "订单", "description": "g", "spec": _spec(repo)}
+    _import(client, doc)
+    assert _import_mode(client, doc, "rename")["results"][0]["name"] == "订单（2）"
+    assert _import_mode(client, doc, "rename")["results"][0]["name"] == "订单（3）"
+    assert _names(client) == ["订单", "订单（2）", "订单（3）"]
+
+
+def test_overwrite_keeps_settings_the_import_cannot_carry(
+    client: TestClient, repo: str,
+) -> None:
+    existing = {
+        "name": "履约",
+        "description": "原目标",
+        "spec": {
+            "agents": [
+                {"id": "bob", "kind": "cursor", "repo": repo, "targetBranch": "main",
+                 "maxRetries": 5},
+                {"id": "peer", "kind": "external", "external": {
+                    "channel": "remote_csflow", "baseUrl": "http://peer:17017",
+                    "flowId": "flow_r", "pairTokenRef": "remote-flow_r",
+                    "inputs": {"a": "1"}, "remoteParamFields": ["a"]}},
+                {"id": "legal", "kind": "external", "external": {
+                    "channel": "human", "assignee": "旧", "replyBaseUrl": "http://me:17017"}},
+                {"id": "leader", "kind": "cursor", "repo": repo, "isLeader": True},
+            ],
+            "tasks": [
+                {"id": "n_a", "ownerAgentId": "bob", "subject": "旧", "description": "旧说明",
+                 "devAutoMerge": False},
+                {"id": "n_f", "ownerAgentId": "peer", "subject": "远程"},
+                {"id": "n_h", "ownerAgentId": "legal", "subject": "法务", "description": "看"},
+                {"id": "ts", "ownerAgentId": "leader", "subject": "汇总", "description": "报",
+                 "dependsOn": ["n_a"], "isLeaderSummary": True},
+            ],
+            "variables": {"csflow.dev_mode": "true"},
+        },
+    }
+    target_id = _import(client, existing)["results"][0]["id"]
+    before = client.get(f"/api/flows/{target_id}").json()
+    version = before["version"]
+
+    design_like = {
+        "name": "履约",
+        "description": "",
+        "spec": {
+            "agents": [
+                {"id": "claude-n_a", "kind": "cursor"},
+                {"id": "remote-n_f", "kind": "external", "external": {
+                    "channel": "remote_csflow", "remoteFlowName": "测试流程",
+                    "remoteParamFields": ["a", "b"]}},
+                {"id": "human-n_h", "kind": "external", "external": {
+                    "channel": "human", "assignee": "法务部"}},
+            ],
+            "tasks": [
+                {"id": "n_a", "ownerAgentId": "claude-n_a", "subject": "需求分析",
+                 "description": "新说明"},
+                {"id": "n_f", "ownerAgentId": "remote-n_f", "subject": "测试"},
+                {"id": "n_h", "ownerAgentId": "human-n_h", "subject": "法务审核",
+                 "description": "审"},
+                {"id": "summary", "ownerAgentId": "", "subject": "Summary",
+                 "description": "汇总", "dependsOn": ["n_a", "n_f", "n_h"],
+                 "isLeaderSummary": True},
+            ],
+        },
+    }
+    out = _import_mode(client, design_like, "overwrite")
+    (item,) = out["results"]
+    assert item["action"] == "overwritten" and item["id"] == target_id
+    assert out["overwritten"] == 1 and out["created"] == 0
+
+    detail = client.get(f"/api/flows/{target_id}").json()
+    assert detail["version"] == version + 1
+    assert detail["description"] == "原目标"  # empty in the import → kept
+    agents = {a["id"]: a for a in detail["spec"]["agents"]}
+    tasks = {t["id"]: t for t in detail["spec"]["tasks"]}
+
+    assert tasks["n_a"]["subject"] == "需求分析"
+    assert tasks["n_a"]["description"] == "新说明"
+    assert tasks["n_a"]["devAutoMerge"] is False
+    assert tasks["n_a"]["ownerAgentId"] == "bob"
+    assert agents["bob"]["repo"] == repo
+    assert agents["bob"]["targetBranch"] == "main"
+    assert agents["bob"]["maxRetries"] == 5
+
+    remote = agents[tasks["n_f"]["ownerAgentId"]]["external"]
+    assert remote["baseUrl"] == "http://peer:17017"
+    assert remote["flowId"] == "flow_r"
+    assert remote["pairTokenRef"] == "remote-flow_r"
+    assert remote["inputs"] == {"a": "1"}
+    assert remote["remoteParamFields"] == ["a", "b"]
+    assert remote["remoteFlowName"] == "测试流程"
+
+    human = agents[tasks["n_h"]["ownerAgentId"]]["external"]
+    assert human["assignee"] == "法务部"
+    assert human["replyBaseUrl"] == "http://me:17017"
+
+    summary = next(t for t in detail["spec"]["tasks"] if t["isLeaderSummary"])
+    assert summary["ownerAgentId"] == "leader"  # import named no leader → kept
+    assert agents["leader"]["isLeader"] is True
+    assert detail["spec"]["variables"]["csflow.dev_mode"] == "true"
+    assert detail["incomplete"] is before["incomplete"]
+    assert _names(client) == ["履约"]
