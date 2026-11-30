@@ -44,8 +44,8 @@ class _Cache:
 
 
 # Process-wide cache of the latest stable version string. ``value is None``
-# means "the last fetch failed or found nothing" — still cached (briefly) so a
-# flaky network doesn't hammer PyPI on every page load.
+# means "no fetch has succeeded yet" — still cached so a flaky network doesn't
+# hammer PyPI on every page load.
 _cache: _Cache | None = None
 
 
@@ -94,13 +94,18 @@ def _fetch_latest_stable_uncached() -> str | None:
 def fetch_latest_stable(*, force: bool = False, now: float | None = None) -> str | None:
     """Return the latest stable version on PyPI, using a TTL cache.
 
-    ``force`` bypasses the cache; ``now`` is injectable for tests.
+    ``force`` bypasses the cache; ``now`` is injectable for tests. A failed
+    fetch keeps the last known version: the WebUI force-refreshes when the
+    upgrade dialog opens, and a network blip must not make an advertised
+    update vanish.
     """
     global _cache
     current = time.monotonic() if now is None else now
     if not force and _cache is not None and (current - _cache.fetched_at) < _CACHE_TTL_SECONDS:
         return _cache.value
     value = _fetch_latest_stable_uncached()
+    if value is None and _cache is not None:
+        value = _cache.value
     _cache = _Cache(value=value, fetched_at=current)
     return value
 

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { Modal } from "@/components/ui";
@@ -60,29 +60,43 @@ function setDismissedVersion(currentVersion: string, latestVersion: string | nul
   }
 }
 
-/** Poll the update-status endpoint on mount and on a slow interval. */
-export function useUpdateStatus(): UpdateStatus | null {
+/**
+ * Poll the update-status endpoint on mount and on a slow interval.
+ *
+ * `refresh()` bypasses both the poll interval and the backend's PyPI cache;
+ * call it when the upgrade dialog opens so it never offers a release that has
+ * since been superseded.
+ */
+export function useUpdateStatus(): {
+  status: UpdateStatus | null;
+  refresh: () => void;
+} {
   const [status, setStatus] = useState<UpdateStatus | null>(null);
+  const mountedRef = useRef(true);
+
+  const load = useCallback((force: boolean) => {
+    api
+      .getUpdateStatus(force)
+      .then((s) => {
+        if (mountedRef.current) setStatus(s);
+      })
+      .catch(() => {
+        /* never block the shell on a flaky check */
+      });
+  }, []);
+
   useEffect(() => {
-    let cancelled = false;
-    const load = () => {
-      api
-        .getUpdateStatus()
-        .then((s) => {
-          if (!cancelled) setStatus(s);
-        })
-        .catch(() => {
-          /* never block the shell on a flaky check */
-        });
-    };
-    load();
-    const timer = window.setInterval(load, REFRESH_MS);
+    mountedRef.current = true;
+    load(false);
+    const timer = window.setInterval(() => load(false), REFRESH_MS);
     return () => {
-      cancelled = true;
+      mountedRef.current = false;
       window.clearInterval(timer);
     };
-  }, []);
-  return status;
+  }, [load]);
+
+  const refresh = useCallback(() => load(true), [load]);
+  return { status, refresh };
 }
 
 type Phase = "idle" | "confirm" | "stopping" | "upgrading" | "done" | "failed";
@@ -102,6 +116,10 @@ export function UpgradeModal({
   // Set once the backend stops responding after an upgrade was triggered, so we
   // can switch the message from "stopping the service" to "service stopped".
   const [serviceStopped, setServiceStopped] = useState(false);
+  // The release the backend actually launched the upgrade toward (it re-checks
+  // PyPI on trigger), shown instead of a possibly older polled `latestVersion`.
+  const [targetVersion, setTargetVersion] = useState<string | null>(null);
+  const latestVersion = targetVersion ?? status.latestVersion;
   const pollRef = useRef<number | null>(null);
   const timeoutRef = useRef<number | null>(null);
 
@@ -184,7 +202,10 @@ export function UpgradeModal({
     setPhase("stopping");
     api
       .triggerUpgrade(confirmActiveRuns)
-      .then(() => startHealthPoll())
+      .then((res) => {
+        if (res.targetVersion) setTargetVersion(res.targetVersion);
+        startHealthPoll();
+      })
       .catch((e) => {
         stopHealthPoll();
         // Active runs appeared between the precheck and the trigger — surface
@@ -260,7 +281,7 @@ export function UpgradeModal({
           <div>
             <div className="text-xs text-ink-400">{t("shell.updateLatest")}</div>
             <div className="font-mono font-medium text-brand-600">
-              v{status.latestVersion}
+              v{latestVersion}
             </div>
           </div>
         </div>
@@ -282,7 +303,7 @@ export function UpgradeModal({
         )}
         {phase === "done" && (
           <p className="text-emerald-700">
-            {t("shell.updateDone", { version: status.latestVersion })}
+            {t("shell.updateDone", { version: latestVersion })}
           </p>
         )}
         {phase === "failed" && (

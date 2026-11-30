@@ -122,9 +122,15 @@ interface BackendHealth {
 export function AppShell() {
   const [health, setHealth] = useState<BackendHealth | null>(null);
   const location = useLocation();
-  const update = useUpdateStatus();
+  const { status: update, refresh: refreshUpdate } = useUpdateStatus();
   const [upgradeOpen, setUpgradeOpen] = useState(() => getUpgradeModalOpen());
   const autoOpenedFor = useRef("");
+
+  // The polled status can be hours old (a newer release may have shipped since
+  // the user dismissed the previous one), so re-check whenever the dialog opens.
+  useEffect(() => {
+    if (upgradeOpen) refreshUpdate();
+  }, [upgradeOpen, refreshUpdate]);
 
   useEffect(() => {
     fetch("/health")

@@ -112,6 +112,34 @@ def test_cache_avoids_repeat_requests(monkeypatch) -> None:
     assert calls["n"] == 2
 
 
+def test_forced_refresh_picks_up_new_release_within_ttl(monkeypatch) -> None:
+    monkeypatch.setattr(update_check, "__version__", "0.1.0")
+    releases = ["0.1.0", "0.2.0"]
+    monkeypatch.setattr(
+        update_check.httpx, "get", lambda *a, **k: _FakeResp(_releases(*releases)),
+    )
+    assert update_check.fetch_latest_stable(now=0.0) == "0.2.0"
+    releases.append("0.3.0")
+    assert update_check.fetch_latest_stable(now=1.0) == "0.2.0"  # cached
+    assert update_check.fetch_latest_stable(force=True, now=2.0) == "0.3.0"
+
+
+def test_failed_refresh_keeps_last_known_version(monkeypatch) -> None:
+    monkeypatch.setattr(update_check, "__version__", "0.1.0")
+    monkeypatch.setattr(
+        update_check.httpx, "get", lambda *a, **k: _FakeResp(_releases("0.1.0", "0.2.0")),
+    )
+    update_check.fetch_latest_stable(now=0.0)
+
+    def _boom(*a, **k):
+        raise RuntimeError("connection reset")
+
+    monkeypatch.setattr(update_check.httpx, "get", _boom)
+    status = update_check.compute_update_status(force=True)
+    assert status.latest_version == "0.2.0"
+    assert status.update_available is True
+
+
 # ── API: GET /update-status ───────────────────────────────────────────
 
 
