@@ -28,6 +28,7 @@ from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from app.models import (
     AgentKind,
+    DerivedFlow,
     ExternalChannel,
     ExternalNodeConfig,
     Flow,
@@ -310,9 +311,19 @@ def lenient_spec(raw: Any, *, by_alias: bool = True) -> dict[str, Any]:
         if isinstance(agent.get("external"), dict):
             converted["external"] = _camel_keys(ExternalNodeConfig, agent["external"])
         agents.append(converted)
+    tasks = []
+    for task in spec["tasks"]:
+        converted = _camel_keys(FlowTask, task)
+        derived = task.get("derived_flows")
+        if isinstance(derived, list):
+            converted["derivedFlows"] = [
+                _camel_keys(DerivedFlow, item) if isinstance(item, dict) else item
+                for item in derived
+            ]
+        tasks.append(converted)
     return {
         "agents": agents,
-        "tasks": [_camel_keys(FlowTask, t) for t in spec["tasks"]],
+        "tasks": tasks,
         "variables": spec["variables"],
     }
 

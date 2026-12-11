@@ -481,9 +481,11 @@ class DerivedFlow(_ApiBase):
     #: Unique within the task; also the second token of the task's
     #: ``csflow-remote-params: <task> <id>`` param report.
     id: str
-    base_url: str
-    flow_id: str
-    pair_token_ref: str
+    # Empty together when a design names the Flow but has no reachable address
+    # or pairing yet. A runnable Flow fills all three.
+    base_url: str = ""
+    flow_id: str = ""
+    pair_token_ref: str = ""
     remote_flow_name: str | None = None
     remote_flow_description: str | None = None
     remote_param_fields: list[str] | None = None
@@ -496,13 +498,18 @@ class DerivedFlow(_ApiBase):
             raise ValueError(
                 "derived flow id must be non-empty and contain only [A-Za-z0-9_-]"
             )
-        if not self.base_url.strip().startswith(("http://", "https://")):
+        base = self.base_url.strip()
+        flow_id = self.flow_id.strip()
+        ref = self.pair_token_ref.strip()
+        if not any((base, flow_id, ref)):
+            return self
+        if not base.startswith(("http://", "https://")):
             raise ValueError(
                 f"derived flow {self.id!r}: 'base_url' must be an absolute http(s) URL"
             )
-        if not self.flow_id.strip():
+        if not flow_id:
             raise ValueError(f"derived flow {self.id!r} requires 'flow_id'")
-        if not self.pair_token_ref.strip():
+        if not ref:
             raise ValueError(f"derived flow {self.id!r} requires 'pair_token_ref'")
         return self
 
