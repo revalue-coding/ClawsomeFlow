@@ -6333,3 +6333,166 @@ async def test_complaint_and_merge_targets_exclude_external(fake_lookup) -> None
     merge_ids = [a.id for a in rc._merge_requirement_agents()]
     assert "ext-node" not in merge_ids
     assert merge_ids == ["oc-worker"]
+
+
+# ── derived flows ("派生流程") ------------------------------------------
+
+
+def _derived_spec() -> FlowSpec:
+    from app.models import DerivedFlow
+
+    spec = _make_spec()
+    spec.variables = {"csflow.runtime.param_fields": '["x"]'}
+    spec.tasks[0].derived_flows = [
+        DerivedFlow(
+            id="derived-a",
+            base_url="http://peer:17017",
+            flow_id="flow-r",
+            pair_token_ref="ref-1",
+            remote_flow_name="Remote report",
+            remote_param_fields=["city", "date", "topic", "empty"],
+            inputs={"date": "2026-12-01"},
+            input_param_refs={"topic": "x"},
+        ),
+    ]
+    return spec
+
+
+def _derived_controller(fake_lookup, spec: FlowSpec, run: FlowRun, inbox: list[dict[str, str]]):
+    snapshots = [
+        TaskSnapshot(task_id="t1", owner_agent_id="alice", status="completed",
+                     locked_by_agent=None, metadata={}, dispatched_at_epoch=None),
+        TaskSnapshot(task_id="ts", owner_agent_id="leader", status="blocked",
+                     locked_by_agent=None, metadata={}, dispatched_at_epoch=None),
+    ]
+
+    async def snap_provider() -> list[TaskSnapshot]:
+        return list(snapshots)
+
+    async def inbox_provider() -> list[dict[str, str]]:
+        return list(inbox)
+
+    return RunController(
+        run=run, spec=spec, flow_description="demo",
+        worktree_lookup=fake_lookup,
+        session_factory=lambda a: _RecordingSession(
+            agent=a, team_name=run.team_name, run_id=run.id,
+        ),
+        snapshot_provider=snap_provider,
+        leader_inbox_provider=inbox_provider,
+    )
+
+
+def _stub_delegate(monkeypatch, *, fail: bool = False) -> list[dict[str, Any]]:
+    from app.services import external_tasks as ext_svc
+
+    calls: list[dict[str, Any]] = []
+
+    async def fake_delegate(**kwargs: Any) -> str:
+        calls.append(kwargs)
+        if fail:
+            raise RuntimeError("remote delegate returned HTTP 401: bad pair token")
+        return "run-remote-1"
+
+    monkeypatch.setattr(ext_svc, "delegate_remote_flow", fake_delegate)
+    return calls
+
+
+async def _drain_background() -> None:
+    for _ in range(20):
+        await asyncio.sleep(0)
+
+
+def _events_of(run_id: str, etype: str) -> list[RunEvent]:
+    return [
+        e for e in get_storage().event_list(run_id=run_id, since_id=None, limit=500)
+        if e.type == etype
+    ]
+
+
+@pytest.mark.asyncio
+async def test_derived_flow_starts_once_with_resolved_params(fake_lookup, monkeypatch) -> None:
+    spec = _derived_spec()
+    run = _persist_flow_and_run(spec)
+    calls = _stub_delegate(monkeypatch)
+    from app.scheduler.prompts import REMOTE_PARAMS_HEADER
+
+    report = f'{REMOTE_PARAMS_HEADER}: t1 derived-a\n{{"city": "Paris", "date": "ignored"}}'
+    rc = _derived_controller(fake_lookup, spec, run, [
+        {"from_agent": "alice", "content": "task t1 done: ok"},
+        {"from_agent": "alice", "content": report},
+    ])
+
+    await rc.tick()
+    await _drain_background()
+    await rc.tick()
+    await _drain_background()
+
+    assert len(calls) == 1
+    call = calls[0]
+    assert call["base_url"] == "http://peer:17017"
+    assert call["flow_id"] == "flow-r"
+    assert call["source_task_id"] == "t1"
+    # bound run param > typed value > the task's own report > placeholder
+    assert call["inputs"] == {
+        "city": "Paris", "date": "2026-12-01", "topic": "y", "empty": "参数为空",
+    }
+    (started,) = _events_of(run.id, "derived_flow_started")
+    assert started.task_id == "t1"
+    assert started.payload["derivedId"] == "derived-a"
+    assert started.payload["remoteRunId"] == "run-remote-1"
+
+
+@pytest.mark.asyncio
+async def test_derived_flow_not_started_when_task_reports_failed(fake_lookup, monkeypatch) -> None:
+    spec = _derived_spec()
+    run = _persist_flow_and_run(spec)
+    calls = _stub_delegate(monkeypatch)
+    rc = _derived_controller(fake_lookup, spec, run, [
+        {"from_agent": "alice", "content": "FAILED:t1: could not finish"},
+    ])
+
+    await rc.tick()
+    await _drain_background()
+
+    assert calls == []
+    assert _events_of(run.id, "derived_flow_started") == []
+
+
+@pytest.mark.asyncio
+async def test_derived_flow_start_failure_is_recorded_and_not_retried(
+    fake_lookup, monkeypatch,
+) -> None:
+    spec = _derived_spec()
+    run = _persist_flow_and_run(spec)
+    calls = _stub_delegate(monkeypatch, fail=True)
+    rc = _derived_controller(fake_lookup, spec, run, [])
+
+    await rc.tick()
+    await _drain_background()
+
+    assert len(calls) == 1
+    (failed,) = _events_of(run.id, "derived_flow_failed")
+    assert "HTTP 401" in failed.payload["error"]
+    assert not rc._pause_evt.is_set()
+
+    # A rebuilt controller (resume) learns from the event stream that this
+    # derived flow was already attempted.
+    rebuilt = _derived_controller(fake_lookup, spec, run, [])
+    rebuilt._seed_derived_launched()
+    rebuilt._tasks["t1"].state = _TaskState.completed
+    rebuilt._derived_pending.add("t1")
+    assert rebuilt._launch_pending_derived_flows() is False
+    await _drain_background()
+    assert len(calls) == 1
+
+
+def test_derived_flow_prompt_asks_only_for_unfilled_fields(fake_lookup) -> None:
+    spec = _derived_spec()
+    run = _persist_flow_and_run(spec)
+    rc = _derived_controller(fake_lookup, spec, run, [])
+
+    (target,) = rc._derived_flow_param_targets(spec.tasks[0])
+    assert target.derived is True
+    assert target.downstream_task_id == "derived-a"
+    assert target.param_fields == ("city", "empty")

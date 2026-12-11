@@ -67,6 +67,7 @@ from app.logging_setup import (
 from app.models import (
     DEFAULT_TARGET_BRANCH,
     AgentKind,
+    DerivedFlow,
     ExternalChannel,
     Flow,
     FlowAgent,
@@ -150,6 +151,11 @@ if TYPE_CHECKING:  # pragma: no cover — typing only
     from app.services.external_tasks import ExternalPollWatch
 
 logger = get_logger("scheduler.controller")
+
+# Outcome of starting one derived flow (payload carries ``derivedId``). These
+# strings are read back on resume for at-most-once start — never rename them.
+DERIVED_FLOW_STARTED_EVENT = "derived_flow_started"
+DERIVED_FLOW_FAILED_EVENT = "derived_flow_failed"
 
 _POST_COMPLAINT_STATUS_KEY = POST_COMPLAINT_STATUS_KEY
 _PAUSE_REASON_INTERNAL_ERROR = PAUSE_REASON_INTERNAL_ERROR
@@ -553,6 +559,14 @@ class RunController:
         # ``dev_pr_auto_skipped`` events so a controller restart never
         # pushes/opens the same PR twice.
         self._dev_pr_hook_fired: set[str] = set()
+        # Derived flows ("派生流程"): tasks that completed this tick and still
+        # have derived flows to start (launched after failure handling, so a
+        # task that also reported FAILED never starts them), and the
+        # (task id, derived flow id) pairs already started or attempted —
+        # seeded on resume from ``derived_flow_started|failed`` events so each
+        # derived flow is started at most once per run.
+        self._derived_pending: set[str] = set()
+        self._derived_launched: set[tuple[str, str]] = set()
         self._snapshot_missing_warned = False
         self._forced_failed = False
         self._failed_task_ids: set[str] = set()
@@ -873,6 +887,7 @@ class RunController:
                 )
             except Exception:  # pragma: no cover - defensive
                 pass
+        self._seed_derived_launched()
         reset_task_ids: list[str] = []
         for s in snaps or []:
             book = self._tasks.get(s.task_id)
@@ -883,6 +898,10 @@ class RunController:
                 self._completed_audited.add(s.task_id)
                 if s.task_id in announced_completed:
                     book.state = _TaskState.completed
+                    # Its completed transition will not be observed again: start
+                    # whatever derived flow the previous controller never got to.
+                    if book.task.derived_flows:
+                        self._derived_pending.add(s.task_id)
                 # else: leave book non-completed → first tick emits task_completed.
                 continue
             owner = (
@@ -1789,6 +1808,11 @@ class RunController:
                     await self._handle_failure(rec)
                     if self._pause_evt.is_set():
                         break
+
+            # 2.1. Start the derived flows of tasks that completed and were not
+            # reset by a failure just now. Fire-and-forget: nothing waits for
+            # a derived flow, and its outcome never affects this run.
+            activity = self._launch_pending_derived_flows() or activity
 
             # 2.5. Fallback recovery: detect runtime-level socket closure in
             # live pane output and proactively requeue the task for redispatch.
@@ -3212,6 +3236,8 @@ class RunController:
                 ):
                     pr_targets.append((agent, book.task))
                     self._dev_pr_hook_fired.add(s.task_id)
+                if book.task.derived_flows:
+                    self._derived_pending.add(s.task_id)
             elif new == _TaskState.pending:
                 # ClawTeam says task is pending, so there is no active dispatch
                 # in flight. Clear local dispatch tracking to avoid waiting for
@@ -3317,6 +3343,175 @@ class RunController:
                 "post_task_audit_failed",
                 agent_id=agent.id, task_id=task.id, error=str(exc),
             )
+
+    # ── Derived flows ("派生流程") ─────────────────────────────────────
+
+    def _seed_derived_launched(self) -> None:
+        """Rebuild the started/attempted derived flows from the event stream."""
+        try:
+            for ev in self.storage.event_list(run_id=self.run.id, limit=100000):
+                if ev.type not in (DERIVED_FLOW_STARTED_EVENT, DERIVED_FLOW_FAILED_EVENT):
+                    continue
+                derived_id = str((ev.payload or {}).get("derivedId") or "")
+                if ev.task_id and derived_id:
+                    self._derived_launched.add((ev.task_id, derived_id))
+        except Exception:  # pragma: no cover - defensive
+            pass
+
+    def _launch_pending_derived_flows(self) -> bool:
+        """Fire-and-forget start of the derived flows of completed tasks."""
+        if not self._derived_pending or self._cancel_evt.is_set():
+            return False
+        launched = False
+        for task_id in sorted(self._derived_pending):
+            book = self._tasks.get(task_id)
+            # A failure in the same tick reset the task: it starts its derived
+            # flows when it completes again.
+            if book is None or book.state != _TaskState.completed:
+                continue
+            todo = [
+                flow for flow in book.task.derived_flows
+                if (task_id, flow.id) not in self._derived_launched
+            ]
+            for flow in todo:
+                self._derived_launched.add((task_id, flow.id))
+            if todo:
+                asyncio.create_task(self._start_derived_flows(book.task, todo))
+                launched = True
+        self._derived_pending.clear()
+        return launched
+
+    async def _start_derived_flows(self, task: FlowTask, flows: list[DerivedFlow]) -> None:
+        """Start each derived flow once; never raises, never waits for a result."""
+        from app.services.external_tasks import delegate_remote_flow
+
+        cfg = load_config()
+        for flow in flows:
+            base: dict[str, Any] = {
+                "derivedId": flow.id,
+                "flowId": flow.flow_id,
+                "flowName": (flow.remote_flow_name or "").strip(),
+                "baseUrl": flow.base_url,
+            }
+            try:
+                inputs = await self._resolve_derived_flow_inputs(task, flow)
+                remote_run_id = await delegate_remote_flow(
+                    base_url=flow.base_url,
+                    flow_id=flow.flow_id,
+                    pair_token_ref=flow.pair_token_ref,
+                    inputs=inputs or None,
+                    source_run_id=self.run.id,
+                    source_task_id=task.id,
+                    cfg=cfg,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "derived_flow_start_failed",
+                    run_id=self.run.id, task_id=task.id, derived_id=flow.id,
+                    error=str(exc),
+                )
+                self._emit_event(
+                    DERIVED_FLOW_FAILED_EVENT,
+                    agent_id=task.owner_agent_id, task_id=task.id,
+                    payload={**base, "error": str(exc)[:500]},
+                )
+                continue
+            self._emit_event(
+                DERIVED_FLOW_STARTED_EVENT,
+                agent_id=task.owner_agent_id, task_id=task.id,
+                payload={**base, "remoteRunId": remote_run_id or "", "inputs": inputs},
+            )
+
+    def _param_ref_values(self, input_param_refs: dict[str, str] | None) -> dict[str, str]:
+        """Remote field → value of the bound run param of THIS Flow (non-empty only)."""
+        declared = set(_declared_flow_param_fields(self.spec))
+        run_inputs = self.run.inputs or {}
+        out: dict[str, str] = {}
+        for remote_field, source_field in (input_param_refs or {}).items():
+            remote = str(remote_field).strip()
+            source = str(source_field).strip()
+            if not remote or source not in declared:
+                continue
+            raw = run_inputs.get(source)
+            value = "" if raw is None else str(raw).strip()
+            if value:
+                out[remote] = value
+        return out
+
+    async def _resolve_derived_flow_inputs(
+        self, task: FlowTask, flow: DerivedFlow,
+    ) -> dict[str, str]:
+        """Param values for a derived flow.
+
+        Same precedence as a remote_csflow node, with the task itself as the
+        only "upstream": run-param binding > typed value > the task's own
+        ``csflow-remote-params: <task> <derived id>`` report > headless-leader
+        fill from the task's result (only when the task's executor is itself a
+        remote Flow, which cannot report) > ``参数为空``.
+        """
+        user_inputs = {str(k): str(v) for k, v in (flow.inputs or {}).items()}
+        fields = [
+            str(f).strip() for f in (flow.remote_param_fields or []) if str(f).strip()
+        ]
+        if not fields:
+            return user_inputs
+        ref_values = self._param_ref_values(flow.input_param_refs)
+        resolved = dict(user_inputs)
+        for f in fields:
+            if str(user_inputs.get(f, "")).strip():
+                resolved[f] = user_inputs[f]
+            if ref_values.get(f):
+                resolved[f] = ref_values[f]
+        missing = [f for f in fields if not str(resolved.get(f, "")).strip()]
+        if missing:
+            inbox = await self._fetch_leader_inbox_structured()
+            reported = self._collect_remote_param_report(
+                inbox,
+                owner_agent_id=task.owner_agent_id,
+                task_id=task.id,
+                downstream_task_id=flow.id,
+            )
+            for f in missing:
+                value = str(reported.get(f, "")).strip()
+                if value:
+                    resolved[f] = value
+            missing = [f for f in fields if not str(resolved.get(f, "")).strip()]
+            owner = self._agents.get(task.owner_agent_id)
+            if (
+                missing
+                and owner is not None
+                and owner.kind == AgentKind.external
+                and owner.external is not None
+                and owner.external.channel == ExternalChannel.remote_csflow
+            ):
+                summary = self._collect_upstream_task_report(
+                    inbox, owner_agent_id=owner.id, task_id=task.id,
+                )
+                if summary:
+                    try:
+                        filled = await self._headless_leader_fill_params(
+                            fields=missing,
+                            context_summaries=[summary],
+                            task_id=task.id,
+                            flow_name=(flow.remote_flow_name or "").strip(),
+                            flow_description=(flow.remote_flow_description or "").strip(),
+                        )
+                    except Exception as exc:  # pragma: no cover — defensive
+                        logger.warning(
+                            "derived_flow_param_fill_failed",
+                            run_id=self.run.id, task_id=task.id, error=str(exc),
+                        )
+                        filled = {}
+                    for f in missing:
+                        value = str(filled.get(f, "")).strip()
+                        if value:
+                            resolved[f] = value
+        for f in fields:
+            if not str(resolved.get(f, "")).strip():
+                resolved[f] = EMPTY_PARAM_PLACEHOLDER
+        return resolved
 
     async def _resolve_dev_pr_worktree_row(
         self, agent: FlowAgent,
@@ -4246,20 +4441,7 @@ class RunController:
             # No declared param schema → legacy behaviour: send static inputs.
             return user_inputs
 
-        declared = set(_declared_flow_param_fields(self.spec))
-        param_refs: dict[str, str] = {}
-        for remote_field, source_field in (ext.input_param_refs or {}).items():
-            remote = str(remote_field).strip()
-            source = str(source_field).strip()
-            if remote and source in declared:
-                param_refs[remote] = source
-        run_inputs = self.run.inputs or {}
-        ref_values: dict[str, str] = {}
-        for remote, source in param_refs.items():
-            raw = run_inputs.get(source)
-            value = "" if raw is None else str(raw).strip()
-            if value:
-                ref_values[remote] = value
+        ref_values = self._param_ref_values(ext.input_param_refs)
 
         # Root remote node (no upstream deps): operator-configured values are
         # the sole source — skip inbox union and headless-leader fill.
@@ -5640,7 +5822,10 @@ class RunController:
             self_merge=self_merge,
             dev_submit_pr=dev_submit_pr,
             merge_reference=merge_reference_enabled(mode=mode),
-            remote_param_targets=self._downstream_remote_param_targets(task.id),
+            remote_param_targets=(
+                self._downstream_remote_param_targets(task.id)
+                + self._derived_flow_param_targets(task)
+            ),
             user_guidance=self._staged_guidance_for(task.id),
         )
 
@@ -5719,6 +5904,40 @@ class RunController:
                         owner.external.remote_flow_description or ""
                     ).strip(),
                     param_fields=fields,
+                )
+            )
+        return tuple(targets)
+
+    def _derived_flow_param_targets(
+        self, task: FlowTask,
+    ) -> tuple[RemoteParamTarget, ...]:
+        """The task's derived flows that still need param values from it.
+
+        Only fields with neither a typed value nor a non-empty bound run param
+        are asked for — those are what the task's own report fills at start.
+        """
+        targets: list[RemoteParamTarget] = []
+        for flow in task.derived_flows:
+            ref_values = self._param_ref_values(flow.input_param_refs)
+            typed = flow.inputs or {}
+            fields = tuple(
+                name for name in (
+                    str(f).strip() for f in (flow.remote_param_fields or [])
+                )
+                if name
+                and not ref_values.get(name)
+                and not str(typed.get(name, "")).strip()
+            )
+            if not fields:
+                continue
+            targets.append(
+                RemoteParamTarget(
+                    downstream_task_id=flow.id,
+                    agent_id="",
+                    flow_name=(flow.remote_flow_name or "").strip(),
+                    flow_description=(flow.remote_flow_description or "").strip(),
+                    param_fields=fields,
+                    derived=True,
                 )
             )
         return tuple(targets)

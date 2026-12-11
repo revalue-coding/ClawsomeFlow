@@ -359,7 +359,24 @@ Produce one JSON object with two arrays:
 - `tasks`: each item has `id`, `ownerAgentId`, `subject` (<=80 chars),
   `description` (1-3 sentences), `outputSummaryRequirement` (REQUIRED — see below),
   `dependsOn` (array of task ids), `isLeaderSummary` (boolean), optional
-  `timeoutSeconds` (default 1800; a human node's task is always 0 = no timeout).
+  `timeoutSeconds` (default 1800; a human node's task is always 0 = no timeout),
+  optional `derivedFlows` (see below).
+
+### `derivedFlows` — keep, never create
+
+A task's `derivedFlows` lists remote Flows that are started automatically when
+that task completes (start-only: nothing waits for them). Each entry has this
+shape:
+
+    {{"id": "derived-x1", "baseUrl": "http://host:17017", "flowId": "flow_abc",
+      "pairTokenRef": "remote-flow_abc", "remoteFlowName": "...",
+      "remoteFlowDescription": "...", "remoteParamFields": ["field"],
+      "inputs": {{"field": "fixed value"}}, "inputParamRefs": {{"field": "thisFlowParam"}}}}
+
+They need pairing credentials you do not have, so you can NEVER add, edit or
+move one. When you keep an existing task that lists `derivedFlows`, keep its
+`id` unchanged and copy its `derivedFlows` verbatim; otherwise omit the field.
+(The editor restores derived flows by task `id` and discards any other value.)
 
 ### `outputSummaryRequirement` — REQUIRED for EVERY task
 
@@ -497,7 +514,11 @@ def _yaml_lines(items: list[dict[str, Any]]) -> str:
     for it_ in items:
         # Render as a short YAML-ish list — agent: id/kind/repo, task: id/owner/subject.
         out.append(
-            "  - " + ", ".join(f"{k}={v}" for k, v in it_.items() if v not in (None, ""))
+            "  - " + ", ".join(
+                f"{k}={json.dumps(v, ensure_ascii=False) if isinstance(v, (list, dict)) else v}"
+                for k, v in it_.items()
+                if v not in (None, "", [], {})
+            )
         )
     return "\n".join(out)
 

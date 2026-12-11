@@ -108,12 +108,13 @@ class UpstreamOutput:
 
 @dataclass(frozen=True)
 class RemoteParamTarget:
-    """One downstream ``remote_csflow`` node that needs param values from
-    the task currently being dispatched.
+    """A remote Flow that needs param values from the task being dispatched:
+    a downstream ``remote_csflow`` node, or (``derived=True``) a derived flow
+    the task starts once it completes.
 
-    Identity is the downstream FlowTask id (header's second token). Flow
-    name + description come from the pasted remote-call-info blob so the
-    upstream agent can judge what each field should contain.
+    Identity is the downstream FlowTask id — or the derived flow id — used as
+    the header's second token. Flow name + description come from the pasted
+    remote-call-info blob so the agent can judge what each field should contain.
     """
 
     downstream_task_id: str
@@ -121,6 +122,7 @@ class RemoteParamTarget:
     flow_name: str
     flow_description: str
     param_fields: tuple[str, ...]
+    derived: bool = False
 
 
 @dataclass(frozen=True)
@@ -258,6 +260,7 @@ def build_leader_dispatch(ctx: DispatchContext) -> str:
         _git_merge_reference_block(ctx),
         _task_block(ctx),
         _user_guidance_block(ctx),
+        _remote_param_collection_block(ctx),
         _leader_completion_steps(ctx),
     ]
     # Drop empty blocks (e.g. _git_merge_reference_block when merge_reference is off).
@@ -406,12 +409,37 @@ def _upstream_outputs_block(ctx: DispatchContext) -> str:
 
 
 def _format_remote_param_target_heading(target: RemoteParamTarget) -> str:
-    """One-line identity for a downstream remote target in the prompt."""
+    """One-line identity for a remote param target in the prompt."""
     name = (target.flow_name or "").strip() or "(unnamed Flow)"
+    if target.derived:
+        return (
+            f"Flow **{name}** started when this task completes "
+            f"(target `{target.downstream_task_id}`)"
+        )
     return (
         f"downstream task `{target.downstream_task_id}` "
         f"(node `{target.agent_id}`) → Flow **{name}**"
     )
+
+
+def _remote_target_count_phrase(
+    targets: tuple[RemoteParamTarget, ...], *, lang: str = "en",
+) -> str:
+    downstream = sum(1 for t in targets if not t.derived)
+    derived = len(targets) - downstream
+    if lang == "zh":
+        parts = []
+        if downstream:
+            parts.append(f"{downstream} 个下游远程 ClawsomeFlow 节点")
+        if derived:
+            parts.append(f"{derived} 个本任务完成后启动的远程 Flow")
+        return "、".join(parts)
+    parts = []
+    if downstream:
+        parts.append(f"{downstream} downstream remote ClawsomeFlow node(s)")
+    if derived:
+        parts.append(f"{derived} remote Flow(s) this task starts when it completes")
+    return " and ".join(parts)
 
 
 def _remote_param_collection_block(ctx: DispatchContext) -> str:
@@ -428,11 +456,10 @@ def _remote_param_collection_block(ctx: DispatchContext) -> str:
     leader = ctx.leader_agent_id
     team = ctx.team_name
     task_id = ctx.task.id
-    n = len(targets)
     lines = [
         "## Remote Parameter Report (extra messages — do NOT skip)",
         (
-            f"{n} downstream remote ClawsomeFlow node(s) need parameter "
+            f"{_remote_target_count_phrase(targets)} need parameter "
             "values from your result. AFTER sending your normal completion "
             "message above, send ONE separate inbox message to the leader "
             "for EACH target below. Never invent values; never include local "
@@ -1224,7 +1251,7 @@ def _remote_param_report_block_external(
         lines = [
             "## 远程参数回报（请写入你的结果摘要）",
             (
-                f"有 {len(targets)} 个下游远程 ClawsomeFlow 节点需要参数。"
+                f"有 {_remote_target_count_phrase(targets, lang='zh')}需要参数。"
                 "请在完成摘要末尾为下列每个目标各附加一块（标题行 + JSON 对象）。"
                 "无法提供的字段填空字符串；不要编造值，也不要写入本机绝对路径。"
             ),
@@ -1238,7 +1265,7 @@ def _remote_param_report_block_external(
         lines = [
             "## Remote Parameter Report (include in your result)",
             (
-                f"{len(targets)} downstream remote ClawsomeFlow node(s) need "
+                f"{_remote_target_count_phrase(targets)} need "
                 "parameter values. At the END of your completion summary, append "
                 "ONE block per target below (header line + JSON object). Use an "
                 "empty string for any field you cannot provide; do not invent "

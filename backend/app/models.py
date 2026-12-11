@@ -465,6 +465,48 @@ class ExternalNodeConfig(_ApiBase):
         return self
 
 
+class DerivedFlow(_ApiBase):
+    """A remote Flow a task starts once it completes ("派生流程").
+
+    Start-only: when the task completes the scheduler delegates ``flow_id`` to
+    the peer exactly like a ``remote_csflow`` node does
+    (``POST {base_url}/api/external/delegate``), records the remote run id and
+    never waits for or reads the result — the task's own run goes on
+    regardless. Same wiring as a remote node: ``pair_token_ref`` names an entry
+    in ``Config.external_remote_targets`` (the secret never lives in the spec)
+    and the param fields resolve like a remote node's (run-param binding >
+    typed value > the task's own report > placeholder).
+    """
+
+    #: Unique within the task; also the second token of the task's
+    #: ``csflow-remote-params: <task> <id>`` param report.
+    id: str
+    base_url: str
+    flow_id: str
+    pair_token_ref: str
+    remote_flow_name: str | None = None
+    remote_flow_description: str | None = None
+    remote_param_fields: list[str] | None = None
+    inputs: dict[str, str] | None = None
+    input_param_refs: dict[str, str] | None = None
+
+    @model_validator(mode="after")
+    def _check_fields(self) -> DerivedFlow:
+        if not self.id or not all(c.isalnum() or c in "-_" for c in self.id):
+            raise ValueError(
+                "derived flow id must be non-empty and contain only [A-Za-z0-9_-]"
+            )
+        if not self.base_url.strip().startswith(("http://", "https://")):
+            raise ValueError(
+                f"derived flow {self.id!r}: 'base_url' must be an absolute http(s) URL"
+            )
+        if not self.flow_id.strip():
+            raise ValueError(f"derived flow {self.id!r} requires 'flow_id'")
+        if not self.pair_token_ref.strip():
+            raise ValueError(f"derived flow {self.id!r} requires 'pair_token_ref'")
+        return self
+
+
 class FlowAgent(_ApiBase):
     """One agent within a Flow (= a long-lived session, see plan §7).
 
@@ -684,6 +726,8 @@ class FlowTask(_ApiBase):
     # one pauses the Flow. Not carried by the leader summary task (its failure
     # reply does not pause) or human / remote-Flow nodes (FlowSpec clears it).
     failure_criteria: list[str] = Field(default_factory=list)
+    # Remote Flows started (never awaited) once this task completes.
+    derived_flows: list[DerivedFlow] = Field(default_factory=list)
     # Not enforced: no Flow task is timed (only the user ends a long run). Kept
     # so specs written by older versions — and those versions on rollback —
     # still round-trip the value.
@@ -730,6 +774,9 @@ class FlowTask(_ApiBase):
             )
         if self.is_leader_summary and self.failure_criteria:
             object.__setattr__(self, "failure_criteria", [])
+        derived_ids = [d.id for d in self.derived_flows]
+        if len(derived_ids) != len(set(derived_ids)):
+            raise ValueError(f"task {self.id!r}: derived flow ids must be unique")
         return self
 
     # Pydantic v2 invokes field_serializers even during nested serialisation
@@ -801,6 +848,20 @@ class FlowSpec(_ApiBase):
         for task in self.tasks:
             if task.owner_agent_id in no_criteria_ids:
                 task.failure_criteria = []
+        return self
+
+    @model_validator(mode="after")
+    def _derived_flow_ids_do_not_shadow_tasks(self) -> FlowSpec:
+        # A param report is addressed ``csflow-remote-params: <task> <target>``,
+        # where the target is a downstream task id OR a derived flow id.
+        task_ids = {t.id for t in self.tasks}
+        for task in self.tasks:
+            for derived in task.derived_flows:
+                if derived.id in task_ids:
+                    raise ValueError(
+                        f"task {task.id!r}: derived flow id {derived.id!r} "
+                        "collides with a task id"
+                    )
         return self
 
 
@@ -1163,6 +1224,7 @@ __all__ = [
     "NON_TUI_KINDS",
     # nested
     "ExternalNodeConfig",
+    "DerivedFlow",
     "FlowAgent",
     "FlowTask",
     "FlowSpec",

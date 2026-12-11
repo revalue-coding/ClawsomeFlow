@@ -286,6 +286,7 @@ def validate_flow_against_db(spec: FlowSpec, storage: StorageBackend) -> None:
     registered_openclaw_ids = {
         row.id for row in list_registered_openclaw_agents(storage=storage)
     }
+    _validate_derived_flow_pair_tokens(spec)
     for a in spec.agents:
         if a.kind == AgentKind.openclaw:
             existing = storage.openclaw_get(a.id)
@@ -432,6 +433,26 @@ def validate_custom_agent_refs(spec: FlowSpec, storage: StorageBackend) -> None:
     """
     for a in spec.agents:
         _validate_custom_agent_ref(a, storage)
+
+
+def _validate_derived_flow_pair_tokens(spec: FlowSpec) -> None:
+    """Every derived flow's pairing credential must be registered locally."""
+    derived = [(t, d) for t in spec.tasks for d in t.derived_flows]
+    if not derived:
+        return
+    from app.config import load_config
+
+    registered = load_config().external_remote_targets
+    for task, flow in derived:
+        ref = flow.pair_token_ref.strip()
+        if ref not in registered:
+            raise FlowValidationError(
+                ERROR_EXTERNAL_PAIR_TOKEN_NOT_FOUND,
+                f"task {task.id!r}: derived flow {flow.id!r} pair_token_ref "
+                f"{ref!r} not found in config.external_remote_targets — paste "
+                "the remote Flow's call info again",
+                {"task_id": task.id, "derived_flow_id": flow.id, "pair_token_ref": ref},
+            )
 
 
 def _validate_custom_agent_ref(a: FlowAgent, storage: StorageBackend) -> None:

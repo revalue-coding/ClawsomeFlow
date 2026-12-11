@@ -809,24 +809,6 @@ async def _post_delegate(
     outbound_package: dict[str, Any],
 ) -> str | None:
     """Delegate the task to a remote ClawsomeFlow; returns the remote run id."""
-    import httpx
-
-    ref = (ext.pair_token_ref or "").strip()
-    secret = (getattr(cfg, "external_remote_targets", None) or {}).get(ref)
-    if not secret:
-        raise RuntimeError(
-            f"pair_token_ref {ref!r} not found in config.external_remote_targets"
-        )
-    url = f"{str(ext.base_url).rstrip('/')}/api/external/delegate"
-    # No instructions travel with a delegation: the remote Flow runs on its own
-    # goal and task descriptions, and only its declared param fields are filled.
-    # No callback fields either: the origin polls the peer for the delegated
-    # run's result, so the origin needs no inbound reachability of its own.
-    body = {
-        "flowId": ext.flow_id,
-        "sourceRunId": outbound_package["runId"],
-        "sourceTaskId": outbound_package["taskId"],
-    }
     # Param-field values for the remote Flow (its run-input fields). The
     # scheduler resolves these at dispatch time (union of upstream reports +
     # user overrides + placeholder) and stamps them onto the package as
@@ -835,9 +817,57 @@ async def _post_delegate(
     # run's inputs — exactly like a local "参数字段" form fill.
     computed_inputs = outbound_package.get("inputs")
     if isinstance(computed_inputs, dict) and computed_inputs:
-        body["inputs"] = dict(computed_inputs)
+        inputs: dict[str, str] | None = dict(computed_inputs)
     elif getattr(ext, "inputs", None):
-        body["inputs"] = dict(ext.inputs)
+        inputs = dict(ext.inputs)
+    else:
+        inputs = None
+    return await delegate_remote_flow(
+        base_url=str(ext.base_url),
+        flow_id=str(ext.flow_id),
+        pair_token_ref=ext.pair_token_ref or "",
+        inputs=inputs,
+        source_run_id=outbound_package["runId"],
+        source_task_id=outbound_package["taskId"],
+        cfg=cfg,
+    )
+
+
+async def delegate_remote_flow(
+    *,
+    base_url: str,
+    flow_id: str,
+    pair_token_ref: str,
+    inputs: dict[str, str] | None,
+    source_run_id: str,
+    source_task_id: str,
+    cfg: Config,
+) -> str | None:
+    """Start ``flow_id`` on a peer ClawsomeFlow (protocol C); returns its run id.
+
+    Shared by remote_csflow nodes (which then poll the run) and derived flows
+    (which only start it). Raises on a missing credential or a non-2xx answer.
+    """
+    import httpx
+
+    ref = (pair_token_ref or "").strip()
+    secret = (getattr(cfg, "external_remote_targets", None) or {}).get(ref)
+    if not secret:
+        raise RuntimeError(
+            f"pair_token_ref {ref!r} not found in config.external_remote_targets"
+        )
+    url = f"{base_url.rstrip('/')}/api/external/delegate"
+    # No instructions travel with a delegation: the remote Flow runs on its own
+    # goal and task descriptions, and only its declared param fields are filled.
+    # No callback fields either: the origin polls the peer for the delegated
+    # run's result, so the origin needs no inbound reachability of its own.
+    body: dict[str, Any] = {
+        "flowId": flow_id,
+        "sourceRunId": source_run_id,
+        "sourceTaskId": source_task_id,
+    }
+    if inputs:
+        body["inputs"] = dict(inputs)
     async with httpx.AsyncClient(timeout=_OUTBOUND_TIMEOUT_SEC) as client:
         resp = await client.post(
             url, json=body, headers={"Authorization": f"Bearer {secret}"},
@@ -1642,6 +1672,7 @@ __all__ = [
     "build_reply_url",
     "classify_result_status",
     "complete_external_task",
+    "delegate_remote_flow",
     "dispatch_external_task",
     "reply_base_is_shareable",
     "resolve_reply_base_url",

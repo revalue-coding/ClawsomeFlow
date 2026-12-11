@@ -444,7 +444,9 @@ _KEEP_AGENT_FIELDS_SAME_KIND = (
     "on_failure", "max_retries", "dispose_after_done", "is_temporary",
 )
 _KEEP_AGENT_FIELDS_WORKTREE = ("repo", "target_branch")
-_KEEP_TASK_FIELDS = ("dev_auto_merge", "dev_submit_pr", "failure_criteria", "timeout_seconds")
+_KEEP_TASK_FIELDS = (
+    "dev_auto_merge", "dev_submit_pr", "failure_criteria", "derived_flows", "timeout_seconds",
+)
 _NO_WORKTREE_KINDS = {AgentKind.openclaw.value, AgentKind.external.value}
 
 
@@ -488,8 +490,9 @@ def merge_for_overwrite(old_raw: Any, new_spec: dict[str, Any]) -> dict[str, Any
     execution settings a design cannot carry are kept from the existing Flow:
     agent working directories / branches and platform settings, remote Flow
     call configuration, webhook endpoints, human-node reply and notification
-    settings, developer-mode switches, failure criteria and timeouts, and Flow variables the
-    import does not set (notifications, modes, …).
+    settings, developer-mode switches, failure criteria, derived flows and
+    timeouts, and Flow variables the import does not set (notifications,
+    modes, …).
 
     Steps are matched by task id (the leader summary task matches the old
     summary task whatever its id); an agent matched through its steps keeps

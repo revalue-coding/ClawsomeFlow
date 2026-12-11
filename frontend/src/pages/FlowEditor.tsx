@@ -27,6 +27,7 @@ import {
   AgentKind,
   CustomAgentSummary,
   DecomposeStatus,
+  DerivedFlow,
   ExternalChannel,
   FlowAgent,
   FlowDetail,
@@ -108,6 +109,19 @@ interface ExistingOwnerOption {
   label: string;
 }
 
+/** Editor form of an API `DerivedFlow` (every field present). */
+interface DerivedFlowDraft {
+  id: string;
+  baseUrl: string;
+  flowId: string;
+  pairTokenRef: string;
+  flowName: string;
+  flowDescription: string;
+  paramFields: string[];
+  inputValues: Record<string, string>;
+  inputParamRefs: Record<string, string>;
+}
+
 interface TaskRow {
   rowKey: string;
   id: string;
@@ -126,6 +140,9 @@ interface TaskRow {
   /** Situations that make this task count as failed (one entry each; blank
    *  entries are dropped on save). Absent in session drafts from older builds. */
   failureCriteria?: string[];
+  /** Remote Flows started once this task completes. Absent in session drafts
+   *  from older builds. */
+  derivedFlows?: DerivedFlowDraft[];
   ownerKind: OwnerKindDraft;
   ownerId: string;
   ownerRepo: string;
@@ -298,6 +315,7 @@ function blankRow(): TaskRow {
     autoMerge: true,
     submitPr: false,
     failureCriteria: [],
+    derivedFlows: [],
     ownerKind: "",
     ownerId: "",
     ownerRepo: "",
@@ -3155,12 +3173,15 @@ export function FlowEditor() {
           setDecomposeCancelling(false);
         }}
         onApply={(proposal) => {
-          const rows = proposalToRows(proposal, openclawOptions, hermesOptions, {
-            id: leaderId.trim(),
-            kind: leaderKind,
-            repo: leaderRepo.trim(),
-            targetBranch: leaderTargetBranch.trim(),
-          });
+          const rows = keepDerivedFlowsById(
+            proposalToRows(proposal, openclawOptions, hermesOptions, {
+              id: leaderId.trim(),
+              kind: leaderKind,
+              repo: leaderRepo.trim(),
+              targetBranch: leaderTargetBranch.trim(),
+            }),
+            tasks,
+          );
           const binding = summaryLeaderBinding(rows);
           if (binding) {
             if (binding.repo) {
@@ -3905,6 +3926,348 @@ function TaskEditModal({
 }
 
 
+/** Edit one derived flow: paste the remote Flow's call info, give a base URL
+ *  this host can reach, and optionally fix / bind param values. The pairing
+ *  credential is registered on OK, exactly like a remote_csflow node's. */
+function DerivedFlowModal({
+  initial,
+  readOnly,
+  runInputFields,
+  takenIds,
+  onSave,
+  onCancel,
+}: {
+  initial: DerivedFlowDraft | null;
+  readOnly: boolean;
+  runInputFields: string[];
+  /** Ids this flow must not reuse (task ids + the task's other derived flows). */
+  takenIds: string[];
+  onSave: (flow: DerivedFlowDraft) => void;
+  onCancel: () => void;
+}) {
+  const { t } = useTranslation();
+  const [draft, setDraft] = useState<DerivedFlowDraft>(() => {
+    if (initial) return initial;
+    let id = `derived-${newRowKey()}`;
+    while (takenIds.includes(id)) id = `derived-${newRowKey()}`;
+    return {
+      id,
+      baseUrl: "",
+      flowId: "",
+      pairTokenRef: "",
+      flowName: "",
+      flowDescription: "",
+      paramFields: [],
+      inputValues: {},
+      inputParamRefs: {},
+    };
+  });
+  const wired = !!(draft.flowId && draft.pairTokenRef);
+  const [pasteOpen, setPasteOpen] = useState(!wired);
+  const [callInfo, setCallInfo] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  function applyFields(
+    prev: DerivedFlowDraft,
+    info: { flowName?: string; flowDescription?: string; paramFields: string[] },
+  ): DerivedFlowDraft {
+    return {
+      ...prev,
+      flowName: (info.flowName || "").trim(),
+      flowDescription: (info.flowDescription || "").trim(),
+      paramFields: info.paramFields,
+      inputValues: reconcileExternalInputValues(info.paramFields, prev.inputValues),
+      inputParamRefs: reconcileExternalInputParamRefs(info.paramFields, prev.inputParamRefs),
+    };
+  }
+
+  function onCallInfoChange(raw: string) {
+    setCallInfo(raw);
+    setError(null);
+    const parsed = parseRemoteCallInfoBlob(raw);
+    if (parsed.ok) {
+      setDraft((prev) => applyFields(prev, {
+        flowName: parsed.info.flowName,
+        flowDescription: parsed.info.flowDescription,
+        paramFields: parsed.paramFields,
+      }));
+    }
+  }
+
+  async function save() {
+    const raw = callInfo.trim();
+    if (raw) {
+      const parsed = parseRemoteCallInfoBlob(raw);
+      if (!parsed.ok) {
+        setError(
+          parsed.reason === "shape"
+            ? t("flowEditor.taskFields.externalRemoteCallInfoShapeInvalid")
+            : t("flowEditor.taskFields.externalRemoteCallInfoInvalid"),
+        );
+        return;
+      }
+    }
+    if (draft.baseUrl.trim() && !isValidExternalBaseUrl(draft.baseUrl)) {
+      setError(t("flowEditor.taskFields.externalBaseUrlInvalid"));
+      return;
+    }
+    setSaving(true);
+    try {
+      const out = await registerRemoteCallInfo(
+        {
+          raw,
+          baseUrl: draft.baseUrl,
+          flowId: draft.flowId,
+          pairTokenRef: draft.pairTokenRef,
+        },
+        t,
+      );
+      if (!out.ok) {
+        setError(out.error);
+        return;
+      }
+      let next: DerivedFlowDraft = { ...draft, baseUrl: out.baseUrl };
+      if (out.registered) {
+        next = applyFields(
+          {
+            ...next,
+            flowId: out.registered.flowId,
+            pairTokenRef: out.registered.pairTokenRef,
+          },
+          {
+            flowName: out.registered.flowName,
+            flowDescription: out.registered.flowDescription,
+            paramFields: out.registered.paramFields || [],
+          },
+        );
+      }
+      onSave(next);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <Modal
+      open={true}
+      onClose={onCancel}
+      title={t("flowEditor.taskFields.derivedFlowModalTitle")}
+      width="max-w-2xl"
+    >
+      <p className="mb-3 text-xs text-ink-500">
+        {t("flowEditor.taskFields.derivedFlowStartOnly")}
+      </p>
+      <label className="label">{t("flowEditor.taskFields.externalRemoteFlow")}</label>
+      <div className="flex items-center justify-between gap-3 rounded-md border border-ink-200 bg-surface px-3 py-2.5 dark:border-ink-400">
+        <div className="min-w-0">
+          <div className="truncate text-sm font-medium text-ink-900">
+            {draft.flowName
+              || draft.flowId
+              || t("flowEditor.taskFields.externalRemoteNotConfigured")}
+          </div>
+          {draft.flowDescription && (
+            <div className="mt-0.5 line-clamp-2 text-xs text-ink-500">
+              {draft.flowDescription}
+            </div>
+          )}
+        </div>
+        {!readOnly && !pasteOpen && (
+          <button
+            type="button"
+            className="btn-outline shrink-0"
+            onClick={() => setPasteOpen(true)}
+          >
+            {t("flowEditor.taskFields.externalRemoteCallInfoUpdateAction")}
+          </button>
+        )}
+      </div>
+      {!readOnly && pasteOpen && (
+        <textarea
+          className="textarea mt-2 h-32 font-mono text-xs"
+          value={callInfo}
+          placeholder={t("flowEditor.taskFields.externalRemoteCallInfoPlaceholder")}
+          onChange={(e) => onCallInfoChange(e.target.value)}
+        />
+      )}
+      <label className="label mt-3">{t("flowEditor.taskFields.externalBaseUrl")}</label>
+      <input
+        className="input font-mono text-xs"
+        value={draft.baseUrl}
+        readOnly={readOnly}
+        placeholder={t("flowEditor.taskFields.externalBaseUrlPlaceholder")}
+        onChange={(e) => {
+          setError(null);
+          setDraft((prev) => ({ ...prev, baseUrl: e.target.value }));
+        }}
+      />
+      {draft.paramFields.length > 0 && (
+        <div className="mt-3">
+          <label className="label">{t("flowEditor.taskFields.derivedFlowParams")}</label>
+          <p className="mb-2 rounded-md border border-brand-100 bg-brand-50/60 px-2.5 py-2 text-xs text-ink-600">
+            {t("flowEditor.taskFields.derivedFlowParamsHint")}
+          </p>
+          <RemoteParamFieldInputs
+            fields={draft.paramFields}
+            values={draft.inputValues}
+            refs={draft.inputParamRefs}
+            runInputFields={runInputFields}
+            readOnly={readOnly}
+            required={false}
+            onChange={(next) =>
+              setDraft((prev) => ({
+                ...prev,
+                inputValues: next.values,
+                inputParamRefs: next.refs,
+              }))
+            }
+          />
+        </div>
+      )}
+      {error && <div className="mt-3 text-sm text-rose-700">{error}</div>}
+      <div className="mt-4 flex justify-end gap-2">
+        <button type="button" className="btn-outline" onClick={onCancel}>
+          {readOnly ? t("common.close") : t("common.cancel")}
+        </button>
+        {!readOnly && (
+          <button
+            type="button"
+            className="btn-primary"
+            disabled={saving}
+            onClick={() => void save()}
+          >
+            {t("common.confirm")}
+          </button>
+        )}
+      </div>
+    </Modal>
+  );
+}
+
+/** One row per remote Flow param field: a typed fixed value, or a binding to
+ *  one of THIS Flow's run params (the two are mutually exclusive per field). */
+function RemoteParamFieldInputs({
+  fields,
+  values,
+  refs,
+  runInputFields,
+  readOnly,
+  required,
+  onChange,
+}: {
+  fields: string[];
+  values: Record<string, string>;
+  refs: Record<string, string>;
+  runInputFields: string[];
+  readOnly: boolean;
+  required: boolean;
+  onChange: (next: { values: Record<string, string>; refs: Record<string, string> }) => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <div className="mt-2 flex flex-col gap-3">
+      {fields.map((field) => {
+        const selectedRef = (refs[field] ?? "").trim();
+        const refIsStale = selectedRef !== "" && !runInputFields.includes(selectedRef);
+        const withoutRef = () => {
+          const nextRefs = { ...refs };
+          delete nextRefs[field];
+          return nextRefs;
+        };
+        return (
+          <div key={field}>
+            <div className="flex items-center gap-3">
+              <span className="shrink-0 text-sm font-bold text-brand-700">
+                {field}
+                {required ? " *" : ""}
+              </span>
+              <div className="flex min-w-0 flex-1 items-center gap-2">
+                <div className="min-w-0 flex-1">
+                  {selectedRef ? (
+                    <div className={`input flex items-center justify-between gap-2 ${
+                      refIsStale
+                        ? "border-amber-300 bg-amber-50"
+                        : "border-brand-200 bg-brand-50"
+                    }`}>
+                      <span className="inline-flex min-w-0 items-center gap-1.5 text-xs">
+                        <span className={`shrink-0 rounded-full px-2 py-0.5 font-medium ${
+                          refIsStale
+                            ? "bg-amber-100 text-amber-800"
+                            : "bg-brand-100 text-brand-700"
+                        }`}>
+                          {t("flowEditor.taskFields.externalInputPassthroughBadge")}
+                        </span>
+                        <span className="truncate font-medium text-ink-800">
+                          {selectedRef}
+                        </span>
+                      </span>
+                      {!readOnly && (
+                        <button
+                          type="button"
+                          className="shrink-0 text-ink-400 hover:text-ink-700"
+                          title={t("flowEditor.taskFields.externalInputPassthroughClear")}
+                          onClick={() => onChange({ values, refs: withoutRef() })}
+                        >
+                          ×
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <input
+                      className="input"
+                      value={values[field] ?? ""}
+                      readOnly={readOnly}
+                      placeholder={t("flowEditor.taskFields.externalInputManualPlaceholder")}
+                      onChange={(e) =>
+                        onChange({
+                          values: { ...values, [field]: e.target.value },
+                          refs: withoutRef(),
+                        })
+                      }
+                    />
+                  )}
+                </div>
+                {!readOnly && runInputFields.length > 0 && (
+                  <select
+                    className="input w-36 shrink-0 text-xs"
+                    value={selectedRef}
+                    title={t("flowEditor.taskFields.externalInputPassthroughSelect")}
+                    onChange={(e) => {
+                      const localField = e.target.value;
+                      if (!localField) {
+                        onChange({ values, refs: withoutRef() });
+                        return;
+                      }
+                      onChange({
+                        values: { ...values, [field]: "" },
+                        refs: { ...refs, [field]: localField },
+                      });
+                    }}
+                  >
+                    <option value="">
+                      {t("flowEditor.taskFields.externalInputPassthroughSelect")}
+                    </option>
+                    {runInputFields.map((localField) => (
+                      <option key={localField} value={localField}>
+                        {localField}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
+            </div>
+            {refIsStale && (
+              <p className="mt-1 text-xs text-amber-700">
+                {t("flowEditor.taskFields.externalInputPassthroughStale")}
+              </p>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 function TaskFormBody({
   row,
   readOnly,
@@ -3948,6 +4311,8 @@ function TaskFormBody({
   const { alert } = useDialog();
   const [pickingRepo, setPickingRepo] = useState(false);
   const [remoteCallInfoOpen, setRemoteCallInfoOpen] = useState(false);
+  /** Derived flow being edited: its index, or -1 for a new one. */
+  const [derivedEditing, setDerivedEditing] = useState<number | null>(null);
   const [remoteCallInfoDraft, setRemoteCallInfoDraft] = useState("");
   const [remoteCallInfoError, setRemoteCallInfoError] = useState<string | null>(null);
   const ownerLocked = readOnly || isSummary;
@@ -4565,121 +4930,20 @@ function TaskFormBody({
                     <p className="mb-2 rounded-md border border-brand-100 bg-brand-50/60 px-2.5 py-2 text-xs text-ink-600">
                       {t("flowEditor.taskFields.externalInputsPassthroughHint")}
                     </p>
-                    <div className="mt-2 flex flex-col gap-3">
-                      {row.externalRemoteParamFields.map((field) => {
-                        const selectedRef = (row.externalInputParamRefs[field] ?? "").trim();
-                        const refIsStale = selectedRef !== ""
-                          && !runInputFields.includes(selectedRef);
-                        return (
-                          <div key={field}>
-                            <div className="flex items-center gap-3">
-                              <span className="shrink-0 text-sm font-bold text-brand-700">
-                                {field}
-                                {row.dependsOn.length === 0 ? " *" : ""}
-                              </span>
-                              <div className="flex min-w-0 flex-1 items-center gap-2">
-                              <div className="min-w-0 flex-1">
-                                {selectedRef ? (
-                                  <div className={`input flex items-center justify-between gap-2 ${
-                                    refIsStale
-                                      ? "border-amber-300 bg-amber-50"
-                                      : "border-brand-200 bg-brand-50"
-                                  }`}>
-                                    <span className="inline-flex min-w-0 items-center gap-1.5 text-xs">
-                                      <span className={`shrink-0 rounded-full px-2 py-0.5 font-medium ${
-                                        refIsStale
-                                          ? "bg-amber-100 text-amber-800"
-                                          : "bg-brand-100 text-brand-700"
-                                      }`}>
-                                        {t("flowEditor.taskFields.externalInputPassthroughBadge")}
-                                      </span>
-                                      <span className="truncate font-medium text-ink-800">
-                                        {selectedRef}
-                                      </span>
-                                    </span>
-                                    {!ownerLocked && (
-                                      <button
-                                        type="button"
-                                        className="shrink-0 text-ink-400 hover:text-ink-700"
-                                        title={t("flowEditor.taskFields.externalInputPassthroughClear")}
-                                        onClick={() => {
-                                          const nextRefs = { ...row.externalInputParamRefs };
-                                          delete nextRefs[field];
-                                          onChange({ externalInputParamRefs: nextRefs });
-                                        }}
-                                      >
-                                        ×
-                                      </button>
-                                    )}
-                                  </div>
-                                ) : (
-                                  <input
-                                    className="input"
-                                    value={row.externalInputValues[field] ?? ""}
-                                    readOnly={ownerLocked}
-                                    placeholder={t(
-                                      "flowEditor.taskFields.externalInputManualPlaceholder",
-                                    )}
-                                    onChange={(e) => {
-                                      const nextRefs = { ...row.externalInputParamRefs };
-                                      delete nextRefs[field];
-                                      onChange({
-                                        externalInputValues: {
-                                          ...row.externalInputValues,
-                                          [field]: e.target.value,
-                                        },
-                                        externalInputParamRefs: nextRefs,
-                                      });
-                                    }}
-                                  />
-                                )}
-                              </div>
-                              {!ownerLocked && runInputFields.length > 0 && (
-                                <select
-                                  className="input w-36 shrink-0 text-xs"
-                                  value={selectedRef}
-                                  title={t(
-                                    "flowEditor.taskFields.externalInputPassthroughSelect",
-                                  )}
-                                  onChange={(e) => {
-                                    const localField = e.target.value;
-                                    const nextRefs = { ...row.externalInputParamRefs };
-                                    if (!localField) {
-                                      delete nextRefs[field];
-                                      onChange({ externalInputParamRefs: nextRefs });
-                                      return;
-                                    }
-                                    nextRefs[field] = localField;
-                                    onChange({
-                                      externalInputValues: {
-                                        ...row.externalInputValues,
-                                        [field]: "",
-                                      },
-                                      externalInputParamRefs: nextRefs,
-                                    });
-                                  }}
-                                >
-                                  <option value="">
-                                    {t("flowEditor.taskFields.externalInputPassthroughSelect")}
-                                  </option>
-                                  {runInputFields.map((localField) => (
-                                    <option key={localField} value={localField}>
-                                      {localField}
-                                    </option>
-                                  ))}
-                                </select>
-                              )}
-                              </div>
-                            </div>
-                            {refIsStale && (
-                              <p className="mt-1 text-xs text-amber-700">
-                                {t("flowEditor.taskFields.externalInputPassthroughStale")}
-                              </p>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
+                    <RemoteParamFieldInputs
+                      fields={row.externalRemoteParamFields}
+                      values={row.externalInputValues}
+                      refs={row.externalInputParamRefs}
+                      runInputFields={runInputFields}
+                      readOnly={ownerLocked}
+                      required={row.dependsOn.length === 0}
+                      onChange={(next) =>
+                        onChange({
+                          externalInputValues: next.values,
+                          externalInputParamRefs: next.refs,
+                        })
+                      }
+                    />
                   </div>
                 )}
               </>
@@ -4775,6 +5039,87 @@ function TaskFormBody({
             </div>
           </div>
         </div>
+      )}
+
+      <div className="md:col-span-2">
+        <label className="label">{t("flowEditor.taskFields.derivedFlows")}</label>
+        <p className="mb-2 text-xs text-ink-500">
+          {t("flowEditor.taskFields.derivedFlowsHint")}
+        </p>
+        <div className="space-y-2">
+          {(row.derivedFlows ?? []).map((flow, idx) => (
+            <div
+              key={flow.id}
+              className="flex items-center gap-2 rounded-md border border-ink-200 bg-surface px-3 py-2 dark:border-ink-400"
+            >
+              <button
+                type="button"
+                className="min-w-0 flex-1 text-left"
+                onClick={() => setDerivedEditing(idx)}
+              >
+                <div className="truncate text-sm font-medium text-ink-900">
+                  {flow.flowName || flow.flowId}
+                </div>
+                <div className="truncate text-xs text-ink-500">
+                  {flow.baseUrl}
+                  {flow.paramFields.length > 0
+                    ? ` · ${t("flowEditor.taskFields.derivedFlowParamSummary", {
+                        fields: flow.paramFields.join(", "),
+                      })}`
+                    : ""}
+                </div>
+              </button>
+              {!readOnly && (
+                <button
+                  type="button"
+                  className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded text-ink-400 hover:bg-rose-50 hover:text-rose-600"
+                  title={t("flowEditor.taskFields.derivedFlowRemove")}
+                  aria-label={t("flowEditor.taskFields.derivedFlowRemove")}
+                  onClick={() =>
+                    onChange({
+                      derivedFlows: (row.derivedFlows ?? []).filter((_, i) => i !== idx),
+                    })
+                  }
+                >
+                  <CloseIcon className="h-3.5 w-3.5" />
+                </button>
+              )}
+            </div>
+          ))}
+          {!readOnly && (
+            <button
+              type="button"
+              className="btn-outline"
+              onClick={() => setDerivedEditing(-1)}
+            >
+              {t("flowEditor.taskFields.derivedFlowAdd")}
+            </button>
+          )}
+        </div>
+      </div>
+
+      {derivedEditing !== null && (
+        <DerivedFlowModal
+          initial={
+            derivedEditing >= 0 ? (row.derivedFlows ?? [])[derivedEditing] ?? null : null
+          }
+          readOnly={readOnly}
+          runInputFields={runInputFields}
+          takenIds={[
+            ...tasks.map((r) => r.id),
+            ...(row.derivedFlows ?? [])
+              .filter((_, i) => i !== derivedEditing)
+              .map((f) => f.id),
+          ]}
+          onCancel={() => setDerivedEditing(null)}
+          onSave={(flow) => {
+            const list = [...(row.derivedFlows ?? [])];
+            if (derivedEditing >= 0) list[derivedEditing] = flow;
+            else list.push(flow);
+            onChange({ derivedFlows: list });
+            setDerivedEditing(null);
+          }}
+        />
       )}
 
       <Modal
@@ -5871,18 +6216,71 @@ async function registerRemoteCallInfoOnSave(
   row: TaskRow,
   t: (key: string, opts?: Record<string, string>) => string,
 ): Promise<{ ok: true; row: TaskRow } | { ok: false; error: string }> {
-  const userBaseUrl = row.externalBaseUrl.trim().replace(/\/+$/, "");
+  const out = await registerRemoteCallInfo(
+    {
+      raw: row.externalRemoteCallInfo,
+      baseUrl: row.externalBaseUrl,
+      flowId: row.externalFlowId,
+      pairTokenRef: row.externalPairTokenRef,
+    },
+    t,
+  );
+  if (!out.ok) return out;
+  if (!out.registered) {
+    return { ok: true, row: { ...row, externalBaseUrl: out.baseUrl } };
+  }
+  // Target Flow with no param fields → clear any leftover manual inputs;
+  // the param hand-off UI/protocol is skipped entirely in that case.
+  const fields = out.registered.paramFields || [];
+  return {
+    ok: true,
+    row: {
+      ...row,
+      externalBaseUrl: out.baseUrl,
+      externalFlowId: out.registered.flowId,
+      externalPairTokenRef: out.registered.pairTokenRef,
+      externalRemoteParamFields: fields,
+      externalRemoteFlowName: (out.registered.flowName || "").trim(),
+      externalRemoteFlowDescription: (out.registered.flowDescription || "").trim(),
+      externalInputValues:
+        fields.length > 0
+          ? reconcileExternalInputValues(fields, row.externalInputValues)
+          : {},
+      externalInputParamRefs:
+        fields.length > 0
+          ? reconcileExternalInputParamRefs(fields, row.externalInputParamRefs)
+          : {},
+    },
+  };
+}
+
+/**
+ * Register a pasted remote-call-info blob (remote_csflow node or derived
+ * flow). ``registered`` is null when nothing new was pasted and the existing
+ * wiring (flowId + pairTokenRef) is kept — only a base-URL correction applies.
+ */
+async function registerRemoteCallInfo(
+  input: { raw: string; baseUrl: string; flowId: string; pairTokenRef: string },
+  t: (key: string, opts?: Record<string, string>) => string,
+): Promise<
+  | {
+      ok: true;
+      baseUrl: string;
+      registered: Awaited<ReturnType<typeof api.registerRemoteTarget>> | null;
+    }
+  | { ok: false; error: string }
+> {
+  const userBaseUrl = input.baseUrl.trim().replace(/\/+$/, "");
   if (!userBaseUrl) {
     return {
       ok: false,
       error: t("flowEditor.taskFields.externalBaseUrlRequired"),
     };
   }
-  const raw = row.externalRemoteCallInfo.trim();
+  const wired = !!(input.flowId.trim() && input.pairTokenRef.trim());
+  const raw = input.raw.trim();
   if (!raw) {
-    if (remoteCsflowConfigured({ ...row, externalBaseUrl: userBaseUrl })) {
-      return { ok: true, row: { ...row, externalBaseUrl: userBaseUrl } };
-    }
+    if (wired) return { ok: true, baseUrl: userBaseUrl, registered: null };
     return {
       ok: false,
       error: t("flowEditor.taskFields.externalRemoteCallInfoEmpty"),
@@ -5900,12 +6298,7 @@ async function registerRemoteCallInfoOnSave(
   if (isPlaceholderPairSecret(parsed.pairSecret)) {
     // Display-only blob from a previous save — keep the already-registered
     // wiring (credential) and accept a base-URL correction.
-    if (
-      row.externalFlowId.trim()
-      && row.externalPairTokenRef.trim()
-    ) {
-      return { ok: true, row: { ...row, externalBaseUrl: userBaseUrl } };
-    }
+    if (wired) return { ok: true, baseUrl: userBaseUrl, registered: null };
     return {
       ok: false,
       error: t("flowEditor.taskFields.externalRemoteCallInfoEmpty"),
@@ -5914,33 +6307,11 @@ async function registerRemoteCallInfoOnSave(
   try {
     // Operator-typed URL wins — blob baseUrl is often empty or an SSH-tunnel
     // Host that the origin process cannot reach.
-    const res = await api.registerRemoteTarget({
+    const registered = await api.registerRemoteTarget({
       ...parsed,
       baseUrl: userBaseUrl,
     });
-    // Target Flow with no param fields → clear any leftover manual inputs;
-    // the param hand-off UI/protocol is skipped entirely in that case.
-    const fields = res.paramFields || [];
-    return {
-      ok: true,
-      row: {
-        ...row,
-        externalBaseUrl: userBaseUrl,
-        externalFlowId: res.flowId,
-        externalPairTokenRef: res.pairTokenRef,
-        externalRemoteParamFields: fields,
-        externalRemoteFlowName: (res.flowName || "").trim(),
-        externalRemoteFlowDescription: (res.flowDescription || "").trim(),
-        externalInputValues:
-          fields.length > 0
-            ? reconcileExternalInputValues(fields, row.externalInputValues)
-            : {},
-        externalInputParamRefs:
-          fields.length > 0
-            ? reconcileExternalInputParamRefs(fields, row.externalInputParamRefs)
-            : {},
-      },
-    };
+    return { ok: true, baseUrl: userBaseUrl, registered };
   } catch (e) {
     return {
       ok: false,
@@ -6145,6 +6516,7 @@ function rowsToSpec(
     failureCriteria: rowUsesFailureCriteria(r)
       ? (r.failureCriteria ?? []).map((c) => c.trim()).filter(Boolean)
       : [],
+    derivedFlows: (r.derivedFlows ?? []).map(derivedFlowToSpec),
     dependsOn: r.dependsOn,
     isLeaderSummary: r.isLeaderSummary,
     timeoutSeconds: r.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS,
@@ -6592,6 +6964,50 @@ function DecomposeModal({
 
 
 /** Convert task rows → minimal hint dicts the decomposer skill can read. */
+/** Carry each existing task's derived flows over to the proposed task with the
+ *  same id; every other proposed task starts with none. */
+function keepDerivedFlowsById(proposed: TaskRow[], existing: TaskRow[]): TaskRow[] {
+  const byId = new Map(existing.map((r) => [r.id.trim(), r.derivedFlows ?? []]));
+  return proposed.map((r) => ({ ...r, derivedFlows: byId.get(r.id.trim()) ?? [] }));
+}
+
+function derivedFlowFromSpec(flow: DerivedFlow): DerivedFlowDraft {
+  const paramFields = flow.remoteParamFields ?? [];
+  return {
+    id: flow.id,
+    baseUrl: flow.baseUrl ?? "",
+    flowId: flow.flowId ?? "",
+    pairTokenRef: flow.pairTokenRef ?? "",
+    flowName: flow.remoteFlowName ?? "",
+    flowDescription: flow.remoteFlowDescription ?? "",
+    paramFields,
+    inputValues: reconcileExternalInputValues(paramFields, flow.inputs ?? {}),
+    inputParamRefs: reconcileExternalInputParamRefs(paramFields, flow.inputParamRefs ?? {}),
+  };
+}
+
+function derivedFlowToSpec(flow: DerivedFlowDraft): DerivedFlow {
+  const inputs: Record<string, string> = {};
+  const refs: Record<string, string> = {};
+  for (const field of flow.paramFields) {
+    const ref = (flow.inputParamRefs[field] ?? "").trim();
+    const value = (flow.inputValues[field] ?? "").trim();
+    if (ref) refs[field] = ref;
+    else if (value) inputs[field] = value;
+  }
+  return {
+    id: flow.id,
+    baseUrl: flow.baseUrl.trim(),
+    flowId: flow.flowId.trim(),
+    pairTokenRef: flow.pairTokenRef.trim(),
+    remoteFlowName: flow.flowName.trim() || null,
+    remoteFlowDescription: flow.flowDescription.trim() || null,
+    remoteParamFields: flow.paramFields.length > 0 ? flow.paramFields : null,
+    inputs: Object.keys(inputs).length > 0 ? inputs : null,
+    inputParamRefs: Object.keys(refs).length > 0 ? refs : null,
+  };
+}
+
 function rowsToHintTasks(rows: TaskRow[]): Record<string, unknown>[] {
   return rows
     .filter((r) => r.id || r.subject)
@@ -6601,6 +7017,7 @@ function rowsToHintTasks(rows: TaskRow[]): Record<string, unknown>[] {
       ownerAgentId: r.ownerId,
       dependsOn: r.dependsOn,
       isLeaderSummary: r.isLeaderSummary,
+      derivedFlows: (r.derivedFlows ?? []).map(derivedFlowToSpec),
     }));
 }
 
@@ -6782,6 +7199,9 @@ function proposalToRows(
       failureCriteria: Array.isArray(tk.failureCriteria ?? tk.failure_criteria)
         ? ((tk.failureCriteria ?? tk.failure_criteria) as unknown[]).map(String)
         : [],
+      // Never taken from the AI: restored from the editor's own task with the
+      // same id when the proposal is applied (the AI holds no credentials).
+      derivedFlows: [],
       ownerKind: meta.kind,
       ownerId,
       ownerRepo: isNonOpenclawKind(meta.kind) ? meta.repo : "",
@@ -6845,6 +7265,7 @@ function specToRows(spec: FlowSpec): TaskRow[] {
         : tk.devAutoMerge !== false,
       submitPr: ownerKind === "openclaw" ? false : !!tk.devSubmitPr,
       failureCriteria: tk.failureCriteria ?? [],
+      derivedFlows: (tk.derivedFlows ?? []).map(derivedFlowFromSpec),
       ownerKind,
       ownerId: tk.ownerAgentId,
       ownerRepo: isNonOpenclawKind(ownerKind) ? a?.repo ?? "" : "",

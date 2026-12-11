@@ -1453,6 +1453,7 @@ export function RunDetail() {
       {/* Receipt attachments submitted with external-task results (kept
           downloadable after the todo card disappears). */}
       <ExternalAttachmentsCard runId={run.id} events={events} />
+      <DerivedFlowsCard events={events} />
 
       {/* Run diff — what actually landed on the baseline branches. Shown from
           awaiting_user_complaint (worktrees still alive, cleanup deferred)
@@ -4061,6 +4062,77 @@ function ExternalAttachmentsCard({
               <span className="text-xs text-ink-400">
                 {formatAttachmentSize(it.size)}
               </span>
+            )}
+          </li>
+        ))}
+      </ul>
+    </Card>
+  );
+}
+
+type DerivedFlowEntry = {
+  key: string;
+  taskId: string;
+  flowName: string;
+  ok: boolean;
+  remoteRunId: string;
+  baseUrl: string;
+  error: string;
+};
+
+/** Remote Flows started by completed nodes (``derived_flow_started|failed``). */
+function collectDerivedFlows(events: RunWsEvent[]): DerivedFlowEntry[] {
+  const out: DerivedFlowEntry[] = [];
+  for (const e of [...events].sort((a, b) => a.id - b.id)) {
+    if (e.type !== "derived_flow_started" && e.type !== "derived_flow_failed") continue;
+    const payload = (e.payload ?? {}) as Record<string, unknown>;
+    const taskId = typeof e.taskId === "string" ? e.taskId : "";
+    out.push({
+      key: `${taskId}:${String(payload.derivedId ?? "")}:${e.id}`,
+      taskId,
+      flowName: String(payload.flowName || payload.flowId || ""),
+      ok: e.type === "derived_flow_started",
+      remoteRunId: String(payload.remoteRunId ?? ""),
+      baseUrl: String(payload.baseUrl ?? ""),
+      error: String(payload.error ?? ""),
+    });
+  }
+  return out;
+}
+
+function DerivedFlowsCard({ events }: { events: RunWsEvent[] }) {
+  const { t } = useTranslation();
+  const items = useMemo(() => collectDerivedFlows(events), [events]);
+  if (items.length === 0) return null;
+  return (
+    <Card>
+      <CardTitle hint={t("runDetail.derivedFlows.cardHint")}>
+        {t("runDetail.derivedFlows.cardTitle")} ({items.length})
+      </CardTitle>
+      <ul className="space-y-1.5 text-sm">
+        {items.map((it) => (
+          <li key={it.key} className="flex flex-wrap items-center gap-2">
+            <span className="font-mono text-xs text-ink-500">{it.taskId}</span>
+            <span className="font-medium text-ink-900">{it.flowName}</span>
+            {it.ok ? (
+              <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-xs text-emerald-700">
+                {t("runDetail.derivedFlows.started")}
+              </span>
+            ) : (
+              <span className="rounded-full bg-rose-50 px-2 py-0.5 text-xs text-rose-700">
+                {t("runDetail.derivedFlows.failed")}
+              </span>
+            )}
+            {it.ok && it.remoteRunId && (
+              <span className="text-xs text-ink-500">
+                {t("runDetail.derivedFlows.remoteRun", {
+                  runId: it.remoteRunId,
+                  baseUrl: it.baseUrl,
+                })}
+              </span>
+            )}
+            {!it.ok && it.error && (
+              <span className="break-all text-xs text-rose-700">{it.error}</span>
             )}
           </li>
         ))}

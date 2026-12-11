@@ -328,9 +328,29 @@ export interface FlowTask {
   /** Situations in which the executor must report this task as failed (pauses
    *  the Flow). Not used by the leader summary task or human / remote-Flow nodes. */
   failureCriteria?: string[];
+  /** Remote Flows started (never awaited) once this task completes. */
+  derivedFlows?: DerivedFlow[];
   dependsOn?: string[];
   isLeaderSummary?: boolean;
   timeoutSeconds?: number;
+}
+
+/** "派生流程": a remote Flow a task starts when it completes. Wired like a
+ *  remote_csflow node (pasted call info + reachable base URL); the pairing
+ *  secret stays in the backend config, only its ref is stored here. */
+export interface DerivedFlow {
+  /** Unique within the task; never equal to a task id. */
+  id: string;
+  baseUrl: string;
+  flowId: string;
+  pairTokenRef: string;
+  remoteFlowName?: string | null;
+  remoteFlowDescription?: string | null;
+  remoteParamFields?: string[] | null;
+  /** Typed fixed values, keyed by remote param field. */
+  inputs?: Record<string, string> | null;
+  /** Remote param field → this Flow's run-param field. */
+  inputParamRefs?: Record<string, string> | null;
 }
 
 export interface FlowSpec {
