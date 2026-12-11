@@ -4099,18 +4099,11 @@ function TaskFormBody({
             return dep?.subject.trim() || dep?.id || id;
           }}
         />
-        <div
-          className={cn(
-            "text-xs mt-1",
-            isSummary && row.dependsOn.length === 0
-              ? "text-rose-700"
-              : "text-ink-500",
-          )}
-        >
-          {isSummary && row.dependsOn.length === 0
-            ? t("flowEditor.summaryNoDepsWarning")
-            : t("flowEditor.taskFields.dependsOnHint")}
-        </div>
+        {isSummary && row.dependsOn.length === 0 && (
+          <div className="text-xs mt-1 text-rose-700">
+            {t("flowEditor.summaryNoDepsWarning")}
+          </div>
+        )}
       </div>
       {isRemoteFlowRow(row) ? (
         <div className="md:col-span-2 rounded-md border border-ink-200 bg-ink-50 px-3 py-2 text-xs leading-relaxed text-ink-600">
@@ -4148,6 +4141,59 @@ function TaskFormBody({
             </div>
           )}
         </div>
+        {rowUsesFailureCriteria(row) && (
+          <div className="md:col-span-2">
+            <label className="label">{t("flowEditor.taskFields.failureCriteria")}</label>
+            <p className="mb-2 text-xs text-ink-500">
+              {t("flowEditor.taskFields.failureCriteriaHint")}
+            </p>
+            <div className="space-y-2">
+              {(row.failureCriteria ?? []).map((item, idx) => (
+                <div key={idx} className="flex items-center gap-2">
+                  <input
+                    className="input flex-1"
+                    value={item}
+                    readOnly={readOnly}
+                    placeholder={t("flowEditor.taskFields.failureCriteriaPlaceholder")}
+                    onChange={(e) => {
+                      const next = [...(row.failureCriteria ?? [])];
+                      next[idx] = e.target.value;
+                      onChange({ failureCriteria: next });
+                    }}
+                  />
+                  {!readOnly && (
+                    <button
+                      type="button"
+                      className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded text-ink-400 hover:bg-rose-50 hover:text-rose-600"
+                      title={t("flowEditor.taskFields.failureCriteriaRemove")}
+                      aria-label={t("flowEditor.taskFields.failureCriteriaRemove")}
+                      onClick={() =>
+                        onChange({
+                          failureCriteria: (row.failureCriteria ?? []).filter(
+                            (_, i) => i !== idx,
+                          ),
+                        })
+                      }
+                    >
+                      <CloseIcon className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+              ))}
+              {!readOnly && (
+                <button
+                  type="button"
+                  className="btn-outline"
+                  onClick={() =>
+                    onChange({ failureCriteria: [...(row.failureCriteria ?? []), ""] })
+                  }
+                >
+                  {t("flowEditor.taskFields.failureCriteriaAdd")}
+                </button>
+              )}
+            </div>
+          </div>
+        )}
         <div className="md:col-span-2">
           <label className="label">
             {t("flowEditor.taskFields.outputSummary")}{" "}
@@ -4727,60 +4773,6 @@ function TaskFormBody({
                 <div className="text-xs text-ink-500 mt-1">{branchHelperText}</div>
               )}
             </div>
-          </div>
-        </div>
-      )}
-
-      {rowUsesFailureCriteria(row) && (
-        <div className="md:col-span-2">
-          <label className="label">{t("flowEditor.taskFields.failureCriteria")}</label>
-          <p className="mb-2 text-xs text-ink-500">
-            {t("flowEditor.taskFields.failureCriteriaHint")}
-          </p>
-          <div className="space-y-2">
-            {(row.failureCriteria ?? []).map((item, idx) => (
-              <div key={idx} className="flex items-center gap-2">
-                <input
-                  className="input flex-1"
-                  value={item}
-                  readOnly={readOnly}
-                  placeholder={t("flowEditor.taskFields.failureCriteriaPlaceholder")}
-                  onChange={(e) => {
-                    const next = [...(row.failureCriteria ?? [])];
-                    next[idx] = e.target.value;
-                    onChange({ failureCriteria: next });
-                  }}
-                />
-                {!readOnly && (
-                  <button
-                    type="button"
-                    className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded text-ink-400 hover:bg-rose-50 hover:text-rose-600"
-                    title={t("flowEditor.taskFields.failureCriteriaRemove")}
-                    aria-label={t("flowEditor.taskFields.failureCriteriaRemove")}
-                    onClick={() =>
-                      onChange({
-                        failureCriteria: (row.failureCriteria ?? []).filter(
-                          (_, i) => i !== idx,
-                        ),
-                      })
-                    }
-                  >
-                    <CloseIcon className="h-3.5 w-3.5" />
-                  </button>
-                )}
-              </div>
-            ))}
-            {!readOnly && (
-              <button
-                type="button"
-                className="btn-outline"
-                onClick={() =>
-                  onChange({ failureCriteria: [...(row.failureCriteria ?? []), ""] })
-                }
-              >
-                {t("flowEditor.taskFields.failureCriteriaAdd")}
-              </button>
-            )}
           </div>
         </div>
       )}

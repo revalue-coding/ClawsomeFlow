@@ -622,7 +622,6 @@ const en = {
       openDirButton: "Open",
       openDirFailed: "Failed to open directory: {{message}}",
       dependsOn: "Depends on (multi)",
-      dependsOnHint: "This node only runs once every listed node is completed.",
       isLeaderSummary: "Leader summary node",
       isLeaderSummaryHint: "When checked, this is the leader's single owned summary node.",
       timeoutSeconds: "Timeout (seconds)",

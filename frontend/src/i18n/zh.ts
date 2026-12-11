@@ -611,7 +611,6 @@ const zh = {
       openDirButton: "打开",
       openDirFailed: "无法打开目录：{{message}}",
       dependsOn: "依赖节点（多选）",
-      dependsOnHint: "本节点必须等所列节点都 completed 后才会派发",
       isLeaderSummary: "leader 汇总节点",
       isLeaderSummaryHint: "勾选后该节点会作为 leader 唯一持有的 summary 节点",
       timeoutSeconds: "超时秒数",
