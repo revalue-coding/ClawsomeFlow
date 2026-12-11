@@ -709,9 +709,28 @@ async def test_ensure_session_idle_reuses_existing_openclaw_tmux(
     assert reused.spawned == 0
 
 
+def _inject_non_explicit_failure(monkeypatch, *, task_id: str, agent_id: str) -> None:
+    """Make detection report a non-explicit failure for *task_id*.
+
+    No live signal produces one since the timeout signal was retired; injecting
+    the old ``timeout`` record keeps the on_failure retry / skip policy covered.
+    """
+    from app.scheduler.failure import FailureReason, FailureRecord
+
+    real = ctrl_mod.detect_failures
+
+    def fake(**kwargs: Any) -> list[FailureRecord]:
+        return [
+            *real(**kwargs),
+            FailureRecord(task_id=task_id, agent_id=agent_id, reason=FailureReason.timeout),
+        ]
+
+    monkeypatch.setattr(ctrl_mod, "detect_failures", fake)
+
+
 @pytest.mark.asyncio
 async def test_failure_retry_marks_session_crashed_and_redispatches(
-    fake_lookup,
+    fake_lookup, monkeypatch,
 ) -> None:
     spec = _make_spec()
     run = _persist_flow_and_run(spec)
@@ -723,7 +742,6 @@ async def test_failure_retry_marks_session_crashed_and_redispatches(
         sessions[agent.id] = s
         return s
 
-    # First snapshot: alice dispatched t1 and now exceeds timeout window.
     snapshots: list[TaskSnapshot] = []
 
     async def snap_provider() -> list[TaskSnapshot]:
@@ -757,6 +775,7 @@ async def test_failure_retry_marks_session_crashed_and_redispatches(
             locked_by_agent=None, metadata={}, dispatched_at_epoch=None,
         ),
     ]
+    _inject_non_explicit_failure(monkeypatch, task_id="t1", agent_id="alice")
     await rc.tick()  # detect failure → retry → resume → redispatch (all 1 tick)
     book = rc._tasks["t1"]
     assert book.retries == 1
@@ -771,7 +790,7 @@ async def test_failure_retry_marks_session_crashed_and_redispatches(
 
 @pytest.mark.asyncio
 async def test_pause_on_max_retries_then_resumable(
-    fake_lookup,
+    fake_lookup, monkeypatch,
 ) -> None:
     spec = _make_spec()
     # Limit max_retries to 0 so first failure aborts.
@@ -822,6 +841,7 @@ async def test_pause_on_max_retries_then_resumable(
             locked_by_agent=None, metadata={}, dispatched_at_epoch=None,
         ),
     ]
+    _inject_non_explicit_failure(monkeypatch, task_id="t1", agent_id="alice")
     await rc.tick()
     assert rc._tasks["t1"].state == _TaskState.blocked
     # Retries exhausted → the backend PAUSES (resumable) rather than terminating.
@@ -1207,6 +1227,7 @@ async def test_skip_policy_escalates_to_failed_and_aborts(
             locked_by_agent=None, metadata={}, dispatched_at_epoch=None,
         ),
     ]
+    _inject_non_explicit_failure(monkeypatch, task_id="t1", agent_id="alice")
     await rc.tick()
 
     book = rc._tasks["t1"]

@@ -678,7 +678,21 @@ class FlowTask(_ApiBase):
     # module instead). Ignored for OpenClaw owners (they always self-merge).
     # Allowed on the leader summary task.
     dev_submit_pr: bool = False
-    timeout_seconds: int = 14400  # 240 min (4h) default
+    # User-listed situations in which the executor must treat this task as
+    # failed / not executable. Rendered into the dispatch's On Failure section
+    # (local agents) or the result-submission section (webhook), so reporting
+    # one pauses the Flow. Not carried by the leader summary task (its failure
+    # reply does not pause) or human / remote-Flow nodes (FlowSpec clears it).
+    failure_criteria: list[str] = Field(default_factory=list)
+    # Not enforced: no Flow task is timed (only the user ends a long run). Kept
+    # so specs written by older versions — and those versions on rollback —
+    # still round-trip the value.
+    timeout_seconds: int = 14400
+
+    @field_validator("failure_criteria")
+    @classmethod
+    def _failure_criteria_clean(cls, v: list[str]) -> list[str]:
+        return [item.strip() for item in v if item and item.strip()]
 
     @field_validator("id")
     @classmethod
@@ -691,8 +705,7 @@ class FlowTask(_ApiBase):
     @classmethod
     def _timeout_positive(cls, v: int) -> int:
         # 0 = "no timeout". External-node tasks are always forced to 0
-        # (FlowSpec._external_tasks_never_time_out); for regular agents the
-        # scheduler's 4h floor applies regardless (failure.py).
+        # (FlowSpec._external_tasks_never_time_out).
         if v < 0:
             raise ValueError("timeout_seconds must be >= 0 (0 = no timeout)")
         return v
@@ -715,6 +728,8 @@ class FlowTask(_ApiBase):
             raise ValueError(
                 "leader summary task cannot enable requires_human_checkpoint"
             )
+        if self.is_leader_summary and self.failure_criteria:
+            object.__setattr__(self, "failure_criteria", [])
         return self
 
     # Pydantic v2 invokes field_serializers even during nested serialisation
@@ -770,6 +785,22 @@ class FlowSpec(_ApiBase):
             if task.owner_agent_id in remote_ids:
                 task.description = ""
                 task.output_summary_requirement = None
+        return self
+
+    @model_validator(mode="after")
+    def _failure_criteria_need_an_agent_executor(self) -> FlowSpec:
+        # A person or a remote Flow is not given failure criteria: the person
+        # decides for themselves, and a remote Flow takes no instructions.
+        no_criteria_ids = {
+            a.id
+            for a in self.agents
+            if a.kind == AgentKind.external
+            and a.external is not None
+            and a.external.channel in (ExternalChannel.human, ExternalChannel.remote_csflow)
+        }
+        for task in self.tasks:
+            if task.owner_agent_id in no_criteria_ids:
+                task.failure_criteria = []
         return self
 
 

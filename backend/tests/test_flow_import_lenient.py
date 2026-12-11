@@ -88,6 +88,30 @@ def test_mistyped_fields_are_imported_as_empty() -> None:
     assert spec["variables"] == {"keep": "v"}
 
 
+def test_overwrite_keeps_failure_criteria_the_import_leaves_empty() -> None:
+    old = {
+        "agents": [{"id": "a", "kind": "claude"}],
+        "tasks": [
+            {"id": "t1", "ownerAgentId": "a", "subject": "s",
+             "failureCriteria": ["coverage < 80%"]},
+            {"id": "t2", "ownerAgentId": "a", "subject": "s2",
+             "failureCriteria": ["old"]},
+        ],
+    }
+    new = fi.sanitize_spec({
+        "agents": [{"id": "a", "kind": "claude"}],
+        "tasks": [
+            {"id": "t1", "ownerAgentId": "a", "subject": "s"},
+            {"id": "t2", "ownerAgentId": "a", "subject": "s2",
+             "failureCriteria": ["new"]},
+        ],
+    })
+    merged = fi.merge_for_overwrite(old, new)
+    by_id = {t["id"]: t for t in merged["tasks"]}
+    assert by_id["t1"]["failure_criteria"] == ["coverage < 80%"]
+    assert by_id["t2"]["failure_criteria"] == ["new"]
+
+
 def test_hidden_task_ids_are_renumbered_and_dependencies_follow() -> None:
     spec = fi.sanitize_spec({
         "agents": [],

@@ -807,3 +807,91 @@ def test_empty_remote_param_fields_means_no_special_handling() -> None:
         remote_param_fields=(),
     ))
     assert "Remote Parameter Report" not in ext_msg
+
+
+# ── User-defined failure criteria (FlowTask.failure_criteria) ─────────
+
+
+def test_worker_dispatch_lists_failure_criteria_inside_on_failure() -> None:
+    task = _task()
+    task.failure_criteria = ["Test coverage below 80%", "Needs files outside src/"]
+    msg = prompts.build_worker_dispatch(_ctx(task=task))
+    on_failure = msg.split("## On Failure", 1)[1]
+    assert "- Test coverage below 80%" in on_failure
+    assert "- Needs files outside src/" in on_failure
+    assert "FAILED:t1:" in on_failure
+
+
+def test_worker_dispatch_without_failure_criteria_is_unchanged() -> None:
+    msg = prompts.build_worker_dispatch(_ctx())
+    assert "The user also defined the situations below" not in msg
+
+
+def test_failure_criteria_drop_blank_entries() -> None:
+    task = FlowTask(
+        id="t1", owner_agent_id="alice", subject="s",
+        failure_criteria=["  ", "coverage < 80%  ", ""],
+    )
+    assert task.failure_criteria == ["coverage < 80%"]
+
+
+def test_failure_criteria_default_empty_for_old_specs() -> None:
+    task = FlowTask.model_validate({"id": "t1", "ownerAgentId": "alice", "subject": "s"})
+    assert task.failure_criteria == []
+    dumped = task.model_dump(by_alias=True)
+    assert dumped["failureCriteria"] == []
+
+
+def test_leader_summary_carries_no_failure_criteria() -> None:
+    task = FlowTask(
+        id="sum", owner_agent_id="leader", subject="Summary",
+        is_leader_summary=True, failure_criteria=["anything"],
+    )
+    assert task.failure_criteria == []
+
+
+def test_human_and_remote_flow_tasks_carry_no_failure_criteria() -> None:
+    from app.models import FlowSpec
+
+    spec = FlowSpec.model_validate({
+        "agents": [
+            {"id": "leader", "kind": "claude", "repo": "/tmp/r", "isLeader": True},
+            {"id": "person", "kind": "external", "external": {"channel": "human"}},
+            {"id": "peer", "kind": "external", "external": {
+                "channel": "remote_csflow", "baseUrl": "http://peer:17017",
+                "flowId": "f1", "pairTokenRef": "p1"}},
+            {"id": "hook", "kind": "external", "external": {
+                "channel": "webhook", "endpointUrl": "https://example.com/hook"}},
+        ],
+        "tasks": [
+            {"id": "t-person", "ownerAgentId": "person", "subject": "a",
+             "failureCriteria": ["x"]},
+            {"id": "t-peer", "ownerAgentId": "peer", "subject": "b",
+             "failureCriteria": ["x"]},
+            {"id": "t-hook", "ownerAgentId": "hook", "subject": "c",
+             "failureCriteria": ["x"]},
+            {"id": "sum", "ownerAgentId": "leader", "subject": "s",
+             "isLeaderSummary": True, "dependsOn": ["t-person", "t-peer", "t-hook"]},
+        ],
+    })
+    by_id = {t.id: t for t in spec.tasks}
+    assert by_id["t-person"].failure_criteria == []
+    assert by_id["t-peer"].failure_criteria == []
+    assert by_id["t-hook"].failure_criteria == ["x"]
+
+
+def test_webhook_task_text_and_package_carry_failure_criteria() -> None:
+    hook = FlowAgent(
+        id="hook", kind=AgentKind.external,
+        external={"channel": "webhook", "endpointUrl": "https://example.com/hook"},
+    )
+    task = _task(id="tx", owner="hook")
+    task.failure_criteria = ["Upstream data is empty"]
+    ctx = _ctx(agent=hook, worktree=None, task=task)
+    en = prompts.build_external_task_text(ctx, lang="en")
+    zh = prompts.build_external_task_text(ctx, lang="zh")
+    assert "Treat the task as FAILED" in en and "  - Upstream data is empty" in en
+    assert "视为任务失败" in zh and "  - Upstream data is empty" in zh
+    assert prompts.build_external_task_package(ctx)["failureCriteria"] == [
+        "Upstream data is empty",
+    ]

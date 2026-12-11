@@ -676,7 +676,9 @@ def _worker_completion_steps(ctx: DispatchContext) -> str:
             "If you CANNOT complete this task successfully — even if you already "
             "committed partial work — you MUST report the failure so the Flow "
             "pauses for the user to fix it (downstream tasks will NOT run, and this "
-            "task will be re-dispatched to you after the fix). Do exactly this:\n"
+            "task will be re-dispatched to you after the fix). "
+            + _failure_criteria_lines(ctx)
+            + "Do exactly this:\n"
             f"1. **MUST** `clawteam inbox send {team} {leader} "
             f"\"FAILED:{task_id}: <one-line reason + what you tried>\"` "
             f"(the message MUST start with the exact literal `FAILED:{task_id}:`).\n"
@@ -686,6 +688,21 @@ def _worker_completion_steps(ctx: DispatchContext) -> str:
             "problem and resume."
         )
     return "## Completion Checklist\n" + "\n".join(steps) + failure_section
+
+
+def _failure_criteria_lines(ctx: DispatchContext) -> str:
+    """The user's failure criteria for this task, as part of On Failure."""
+    criteria = [c.strip() for c in ctx.task.failure_criteria if c and c.strip()]
+    if not criteria:
+        return ""
+    listed = "\n".join(f"- {c}" for c in criteria)
+    return (
+        "The user also defined the situations below as FAILED / not executable "
+        "for this task. If ANY of them occurs, stop and treat the task as failed "
+        "— do not work around it, even if you could still finish something:\n"
+        f"{listed}\n"
+        "When reporting, name the situation that occurred in the reason. "
+    )
 
 
 def _public_flow_inputs(flow_inputs: dict[str, object] | None) -> dict[str, object]:
@@ -1038,6 +1055,15 @@ def build_external_task_text(
         submit,
     ]
     if ext is not None and ext.channel == ExternalChannel.webhook:
+        criteria = [c.strip() for c in ctx.task.failure_criteria if c and c.strip()]
+        if criteria:
+            listed = "\n".join(f"  - {c}" for c in criteria)
+            blocks[-1] += (
+                "\n- 出现以下任一情况即视为任务失败，请提交失败并写明发生的是哪一种：\n"
+                if resolved == "zh" else
+                "\n- Treat the task as FAILED if any of these occurs, and name "
+                "the one that occurred in the failure reason:\n"
+            ) + listed
         notes = WEBHOOK_REMOTE_NOTES_ZH if resolved == "zh" else WEBHOOK_REMOTE_NOTES
         blocks.append(f"{notes_h}\n{notes}")
     remote_block = _remote_param_report_block_external(ctx, lang=resolved)
@@ -1267,6 +1293,7 @@ def build_external_task_package(ctx: DispatchContext) -> dict[str, object]:
         "leaderAgentId": ctx.leader_agent_id,
         "clawteamTaskId": ctx.clawteam_task_id,
         "timeoutSeconds": ctx.task.timeout_seconds,
+        "failureCriteria": list(ctx.task.failure_criteria),
         "upstreamOutputs": [
             {
                 "taskId": u.task_id,

@@ -10,10 +10,10 @@ The active signals:
 1. **worker_reported_failed** — task metadata key ``csflow_failed`` was set
    by the worker (the dispatch template tells workers to do this when a step
    genuinely can't be completed).
-2. **timeout** — wall-clock since dispatch exceeded effective timeout:
-   ``max(FlowTask.timeout_seconds, 14400)``. Local agents only: an external
-   executor (human / webhook / remote Flow) may legitimately wait forever —
-   e.g. a remote Flow paused by its own user — so only the user ends that wait.
+2. **timeout** — RETIRED: no task is timed any more (local or external).
+   How long a node may run is the user's call — they pause or terminate the
+   run themselves. The enum value stays so ``task_failed`` events and pause
+   banners recorded by older versions still render.
 3. **leader_inbox_failed** — leader received an inbox message starting with
    ``FAILED:`` (a final-resort signal we honour even if the worker forgot to
    set the metadata key).
@@ -28,7 +28,6 @@ The active signals:
 
 from __future__ import annotations
 
-import time
 from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import Enum
@@ -39,10 +38,8 @@ from app.models import AgentKind, FlowAgent, FlowTask, OnFailure
 
 logger = get_logger("scheduler.failure")
 
-# Runtime safety floor: timeout less than 240 minutes (4h) is treated as too
-# aggressive for Flow-level scheduling. Public so other schedulers of real
-# task execution (e.g. headless complaint/merge dispatch) reuse the same
-# "never misjudge a long-but-healthy task" floor.
+# Ceiling for the headless complaint/merge dispatch subprocess (a real agent
+# task run in the foreground). Flow tasks themselves are no longer timed.
 MIN_TASK_TIMEOUT_SECONDS = 14400
 # Backwards-compat alias (older imports).
 _MIN_TASK_TIMEOUT_SECONDS = MIN_TASK_TIMEOUT_SECONDS
@@ -70,8 +67,8 @@ class FailureRecord:
     #: triggered it). Empty for local failures. Recorded on the ``task_failed``
     #: event so a rebuilt controller can skip an already-handled receipt.
     external_nonce: str = ""
-    #: Timeout signal only: how long the task had been out vs. its effective
-    #: limit.
+    #: Retired timeout signal only (kept for rendering older records): how long
+    #: the task had been out vs. its effective limit.
     elapsed_seconds: int | None = None
     limit_seconds: int | None = None
 
@@ -124,53 +121,23 @@ def detect_failures(
     Signals are evaluated in the order listed in the module docstring; the
     first matching signal "wins" per task (we don't double-count).
 
-    *agents* (owner_agent_id → FlowAgent, optional) exempts tasks owned by
-    **external execution nodes** from the timeout signal entirely, whatever
-    their ``timeout_seconds`` says.
+    *agents* (owner_agent_id → FlowAgent, optional) lets the inbox signal skip
+    tasks owned by **external execution nodes**.
     """
     # Kept in signature for call-site compatibility / future expansion.
-    del team_name, leader_agent_id
+    del team_name, leader_agent_id, now
     out: list[FailureRecord] = []
-    now = now if now is not None else time.time()
-    # Materialise so we can iterate twice (signals 1-2 loop + the
-    # completed-task lookup for signal 3 below).
-    snapshots = list(snapshots)
 
     for snap in snapshots:
         # Skip terminal states.
         if snap.status in ("completed",):
             continue
-        ftask = flow_tasks.get(snap.task_id)
 
         # Signal 1: explicit metadata.
         marker = snap.metadata.get("csflow_failed") if snap.metadata else None
         if marker:
             out.append(_record(snap, FailureReason.worker_reported, str(marker)))
             continue
-
-        # Signal 2: timeout.
-        if (
-            ftask is not None
-            and snap.dispatched_at_epoch is not None
-            and snap.status in ("pending", "in_progress")
-        ):
-            owner = (agents or {}).get(ftask.owner_agent_id)
-            if owner is not None and owner.kind == AgentKind.external:
-                continue
-            elapsed = now - snap.dispatched_at_epoch
-            configured_timeout = max(int(ftask.timeout_seconds), 1)
-            effective_timeout = max(configured_timeout, _MIN_TASK_TIMEOUT_SECONDS)
-            if elapsed > effective_timeout:
-                bounds = f"(configured={configured_timeout}s, min={_MIN_TASK_TIMEOUT_SECONDS}s)"
-                out.append(FailureRecord(
-                    task_id=snap.task_id,
-                    agent_id=snap.locked_by_agent or snap.owner_agent_id,
-                    reason=FailureReason.timeout,
-                    detail=f"elapsed={int(elapsed)}s > limit={effective_timeout}s {bounds}",
-                    elapsed_seconds=int(elapsed),
-                    limit_seconds=effective_timeout,
-                ))
-                continue
 
     # Signal 3: leader inbox FAILED:<task_id>:<reason> — LOCAL workers only.
     # The worker protocol REQUIRES a local node that cannot complete to send this

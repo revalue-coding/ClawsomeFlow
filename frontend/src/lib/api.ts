@@ -325,6 +325,9 @@ export interface FlowTask {
    *  Default false; fully independent of devAutoMerge (both on = local
    *  self-merge + remote PR). */
   devSubmitPr?: boolean;
+  /** Situations in which the executor must report this task as failed (pauses
+   *  the Flow). Not used by the leader summary task or human / remote-Flow nodes. */
+  failureCriteria?: string[];
   dependsOn?: string[];
   isLeaderSummary?: boolean;
   timeoutSeconds?: number;

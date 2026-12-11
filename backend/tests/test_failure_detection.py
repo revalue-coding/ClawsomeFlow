@@ -61,22 +61,22 @@ def test_worker_reported_via_metadata() -> None:
     assert "build broken" in failures[0].detail
 
 
-# ── signal 2: timeout ------------------------------------------------
+# ── signal 2: timeout (retired) --------------------------------------
 
 
-def test_timeout_detected() -> None:
-    snaps = [_snap(dispatched=100.0)]  # very old
-    failures = F.detect_failures(
-        team_name="csflow-x",
-        flow_tasks={"t1": _ftask(timeout=10)}, snapshots=snaps,
-        leader_agent_id="leader",
-        now=14600.0,  # runtime lower bound is 14400s (4h)
-    )
-    assert len(failures) == 1
-    assert failures[0].reason == F.FailureReason.timeout
-    assert "min=14400s" in failures[0].detail
-    assert failures[0].elapsed_seconds == 14500
-    assert failures[0].limit_seconds == 14400
+def test_local_task_never_times_out() -> None:
+    """No task is timed: a local agent running for days is not a failure —
+    only the user pauses or terminates it."""
+    for status in ("pending", "in_progress"):
+        failures = F.detect_failures(
+            team_name="csflow-x",
+            flow_tasks={"t1": _ftask(timeout=10)},
+            snapshots=[_snap(status=status, dispatched=0.0)],
+            leader_agent_id="leader",
+            agents={"alice": _agent()},
+            now=30 * 86400.0,
+        )
+        assert failures == []
 
 
 def test_external_owner_never_times_out() -> None:

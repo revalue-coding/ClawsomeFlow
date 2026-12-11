@@ -123,6 +123,9 @@ interface TaskRow {
    *  per-task (NOT agent-synced, unlike autoMerge); ignored unless the Flow
    *  is in developer mode; never set for OpenClaw owners. */
   submitPr: boolean;
+  /** Situations that make this task count as failed (one entry each; blank
+   *  entries are dropped on save). Absent in session drafts from older builds. */
+  failureCriteria?: string[];
   ownerKind: OwnerKindDraft;
   ownerId: string;
   ownerRepo: string;
@@ -294,6 +297,7 @@ function blankRow(): TaskRow {
     requiresHumanCheckpoint: false,
     autoMerge: true,
     submitPr: false,
+    failureCriteria: [],
     ownerKind: "",
     ownerId: "",
     ownerRepo: "",
@@ -4727,6 +4731,60 @@ function TaskFormBody({
         </div>
       )}
 
+      {rowUsesFailureCriteria(row) && (
+        <div className="md:col-span-2">
+          <label className="label">{t("flowEditor.taskFields.failureCriteria")}</label>
+          <p className="mb-2 text-xs text-ink-500">
+            {t("flowEditor.taskFields.failureCriteriaHint")}
+          </p>
+          <div className="space-y-2">
+            {(row.failureCriteria ?? []).map((item, idx) => (
+              <div key={idx} className="flex items-center gap-2">
+                <input
+                  className="input flex-1"
+                  value={item}
+                  readOnly={readOnly}
+                  placeholder={t("flowEditor.taskFields.failureCriteriaPlaceholder")}
+                  onChange={(e) => {
+                    const next = [...(row.failureCriteria ?? [])];
+                    next[idx] = e.target.value;
+                    onChange({ failureCriteria: next });
+                  }}
+                />
+                {!readOnly && (
+                  <button
+                    type="button"
+                    className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded text-ink-400 hover:bg-rose-50 hover:text-rose-600"
+                    title={t("flowEditor.taskFields.failureCriteriaRemove")}
+                    aria-label={t("flowEditor.taskFields.failureCriteriaRemove")}
+                    onClick={() =>
+                      onChange({
+                        failureCriteria: (row.failureCriteria ?? []).filter(
+                          (_, i) => i !== idx,
+                        ),
+                      })
+                    }
+                  >
+                    <CloseIcon className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+            ))}
+            {!readOnly && (
+              <button
+                type="button"
+                className="btn-outline"
+                onClick={() =>
+                  onChange({ failureCriteria: [...(row.failureCriteria ?? []), ""] })
+                }
+              >
+                {t("flowEditor.taskFields.failureCriteriaAdd")}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       <Modal
         open={remoteCallInfoOpen}
         onClose={() => setRemoteCallInfoOpen(false)}
@@ -5715,6 +5773,19 @@ function isRemoteFlowRow(row: Pick<TaskRow, "ownerKind" | "externalChannel">): b
   return row.ownerKind === "external" && row.externalChannel === "remote_csflow";
 }
 
+/** Failure criteria are for agent executors only: the leader summary's failure
+ *  does not pause the Flow, a person judges for themselves, and a remote Flow
+ *  takes no instructions. */
+function rowUsesFailureCriteria(
+  row: Pick<TaskRow, "ownerKind" | "externalChannel" | "isLeaderSummary">,
+): boolean {
+  if (row.isLeaderSummary) return false;
+  return !(
+    row.ownerKind === "external"
+    && (row.externalChannel === "human" || row.externalChannel === "remote_csflow")
+  );
+}
+
 function remoteCsflowConfigured(row: TaskRow): boolean {
   return !!(
     row.externalBaseUrl.trim()
@@ -6079,6 +6150,9 @@ function rowsToSpec(
       r.ownerKind === "openclaw" || r.ownerKind === "external"
         ? false
         : !!r.submitPr,
+    failureCriteria: rowUsesFailureCriteria(r)
+      ? (r.failureCriteria ?? []).map((c) => c.trim()).filter(Boolean)
+      : [],
     dependsOn: r.dependsOn,
     isLeaderSummary: r.isLeaderSummary,
     timeoutSeconds: r.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS,
@@ -6713,6 +6787,9 @@ function proposalToRows(
       submitPr: meta.kind === "openclaw"
         ? false
         : !!(tk.devSubmitPr ?? tk.dev_submit_pr),
+      failureCriteria: Array.isArray(tk.failureCriteria ?? tk.failure_criteria)
+        ? ((tk.failureCriteria ?? tk.failure_criteria) as unknown[]).map(String)
+        : [],
       ownerKind: meta.kind,
       ownerId,
       ownerRepo: isNonOpenclawKind(meta.kind) ? meta.repo : "",
@@ -6775,6 +6852,7 @@ function specToRows(spec: FlowSpec): TaskRow[] {
         ? true
         : tk.devAutoMerge !== false,
       submitPr: ownerKind === "openclaw" ? false : !!tk.devSubmitPr,
+      failureCriteria: tk.failureCriteria ?? [],
       ownerKind,
       ownerId: tk.ownerAgentId,
       ownerRepo: isNonOpenclawKind(ownerKind) ? a?.repo ?? "" : "",
