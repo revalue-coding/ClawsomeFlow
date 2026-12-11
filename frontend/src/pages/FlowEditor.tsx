@@ -3904,9 +3904,9 @@ function TaskEditModal({
         onChange={patch}
       />
       {saveError && (
-        <div className="text-sm text-rose-700 mt-3">{saveError}</div>
+        <div className="text-sm text-rose-700 mt-4">{saveError}</div>
       )}
-      <div className="flex justify-end gap-2 mt-4">
+      <div className="flex justify-end gap-2 mt-6">
         <button type="button" className="btn-outline" onClick={onCancel}>
           {readOnly ? t("common.close") : t("flowEditor.modalCancel")}
         </button>
@@ -4055,10 +4055,10 @@ function DerivedFlowModal({
       title={t("flowEditor.taskFields.derivedFlowModalTitle")}
       width="max-w-2xl"
     >
-      <p className="mb-3 text-xs text-ink-500">
+      <p className="mb-5 text-xs text-ink-500">
         {t("flowEditor.taskFields.derivedFlowStartOnly")}
       </p>
-      <label className="label">{t("flowEditor.taskFields.externalRemoteFlow")}</label>
+      <label className="label mb-1.5">{t("flowEditor.taskFields.externalRemoteFlow")}</label>
       <div className="flex items-center justify-between gap-3 rounded-md border border-ink-200 bg-surface px-3 py-2.5 dark:border-ink-400">
         <div className="min-w-0">
           <div className="truncate text-sm font-medium text-ink-900">
@@ -4090,7 +4090,7 @@ function DerivedFlowModal({
           onChange={(e) => onCallInfoChange(e.target.value)}
         />
       )}
-      <label className="label mt-3">{t("flowEditor.taskFields.externalBaseUrl")}</label>
+      <label className="label mb-1.5 mt-6">{t("flowEditor.taskFields.externalBaseUrl")}</label>
       <input
         className="input font-mono text-xs"
         value={draft.baseUrl}
@@ -4102,8 +4102,8 @@ function DerivedFlowModal({
         }}
       />
       {draft.paramFields.length > 0 && (
-        <div className="mt-3">
-          <label className="label">{t("flowEditor.taskFields.derivedFlowParams")}</label>
+        <div className="mt-6">
+          <label className="label mb-1.5">{t("flowEditor.taskFields.derivedFlowParams")}</label>
           <p className="mb-2 rounded-md border border-brand-100 bg-brand-50/60 px-2.5 py-2 text-xs text-ink-600">
             {t("flowEditor.taskFields.derivedFlowParamsHint")}
           </p>
@@ -4124,8 +4124,8 @@ function DerivedFlowModal({
           />
         </div>
       )}
-      {error && <div className="mt-3 text-sm text-rose-700">{error}</div>}
-      <div className="mt-4 flex justify-end gap-2">
+      {error && <div className="mt-4 text-sm text-rose-700">{error}</div>}
+      <div className="mt-6 flex justify-end gap-2">
         <button type="button" className="btn-outline" onClick={onCancel}>
           {readOnly ? t("common.close") : t("common.cancel")}
         </button>
@@ -4426,7 +4426,7 @@ function TaskFormBody({
   }
 
   return (
-    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+    <div className="grid grid-cols-1 gap-x-4 gap-y-6 md:grid-cols-2 [&_.label]:mb-1.5">
       {isSummary && (
         <div className="md:col-span-2 text-xs text-ink-500 bg-ink-50 rounded-md p-2">
           ⭐ {t("flowEditor.summaryTaskLocked")}
@@ -4584,6 +4584,8 @@ function TaskFormBody({
         </div>
         </>
       )}
+
+      <div className="md:col-span-2 border-t border-ink-100 dark:border-ink-400" aria-hidden />
 
       {/* Owner picker */}
       <div>
@@ -4763,7 +4765,7 @@ function TaskFormBody({
 
       {ownerIsExternal && (
         <div className="md:col-span-2">
-          <div className="grid gap-2 md:grid-cols-2">
+          <div className="grid gap-x-4 gap-y-5 md:grid-cols-2">
             {row.externalChannel === "human" && (
               <>
                 <div>
@@ -4971,7 +4973,7 @@ function TaskFormBody({
 
       {ownerShowsRepoFields && (
         <div className="md:col-span-2">
-          <div className="grid gap-2 md:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)]">
+          <div className="grid gap-x-4 gap-y-5 md:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)]">
             <div>
               <label className="label">
                 {t("flowEditor.taskFields.claudeRepoPath")}
@@ -5042,6 +5044,8 @@ function TaskFormBody({
           </div>
         </div>
       )}
+
+      <div className="md:col-span-2 border-t border-ink-100 dark:border-ink-400" aria-hidden />
 
       <div className="md:col-span-2">
         <label className="label">{t("flowEditor.taskFields.derivedFlows")}</label>
