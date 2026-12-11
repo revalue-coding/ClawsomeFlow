@@ -1181,6 +1181,71 @@ def _read_gateway_status_text(agent_id: str) -> str:
     return combined
 
 
+_GATEWAY_RUNTIME_STATUS_FILE = "gateway_state.json"
+
+# ``gateway status`` wording differs per service manager: systemd (Linux)
+# prints "User/System gateway service is …", launchd (macOS) prints its own
+# lines, and a manually started gateway shows up as "Gateway is running".
+_GATEWAY_RUNNING_MARKERS = (
+    "User gateway service is running",
+    "System gateway service is running",
+    "Gateway is supervised by launchd (PID",
+    "Detached fallback process is running",
+    "Gateway is running (PID",
+)
+_GATEWAY_STOPPED_MARKERS = (
+    "User gateway service is stopped",
+    "System gateway service is stopped",
+    "Gateway service is not loaded",
+    "No fallback process is running",
+    "Gateway is not running",
+)
+
+
+def _pid_alive(raw: Any) -> bool:
+    try:
+        pid = int(raw)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _gateway_runtime_state(agent_id: str) -> tuple[bool, str] | None:
+    """Gateway health from the ``gateway_state.json`` the gateway writes into
+    its profile — the same on systemd and launchd hosts. ``None`` when the file
+    is missing or unreadable (e.g. an older Hermes), so the caller falls back
+    to parsing ``gateway status``. The file is rewritten only on state
+    transitions, so liveness is judged by its pid, not its age."""
+    path = hermes_profile_root(agent_id) / _GATEWAY_RUNTIME_STATUS_FILE
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    state = str(data.get("gateway_state") or "").strip()
+    reason = str(data.get("exit_reason") or "").strip()
+    if state == "running":
+        if _pid_alive(data.get("pid")):
+            return True, "Gateway is running"
+        return False, "gateway process is not running"
+    if state == "startup_failed":
+        return False, reason or "gateway startup failed"
+    if state == "stopped":
+        return False, reason or "gateway is stopped"
+    return False, f"gateway is {state or 'not running'}"
+
+
 def _interpret_gateway_status(text: str) -> tuple[bool, str]:
     """Return (running_ok, human_message). ``gateway start`` can exit 0 while
     systemd is crash-looping (e.g. Telegram token already bound to another profile)."""
@@ -1190,32 +1255,41 @@ def _interpret_gateway_status(text: str) -> tuple[bool, str]:
         if "Last startup issue:" in line:
             issue = line.split("Last startup issue:", 1)[1].strip()
             break
-    running = "User gateway service is running" in text
-    stopped = "User gateway service is stopped" in text
-    if running and not issue:
-        return True, "User gateway service is running"
+    running = next((m for m in _GATEWAY_RUNNING_MARKERS if m in text), None)
+    stopped = next((m for m in _GATEWAY_STOPPED_MARKERS if m in text), None)
     if issue:
         return False, issue
-    if stopped:
-        return False, "User gateway service is stopped"
     if "activating (auto-restart)" in text or "Restart pending" in text:
         return False, "gateway service failed to stay running"
     if running:
-        return True, "User gateway service is running"
+        return True, "Gateway is running"
+    if stopped:
+        return False, stopped
     tail = next((ln.strip() for ln in reversed(text.splitlines()) if ln.strip()), "")
     return False, tail or "gateway status could not be verified"
 
 
+def _gateway_state(agent_id: str) -> tuple[bool, str, str]:
+    """(running_ok, message, raw ``gateway status`` text — empty when the
+    runtime status file answered)."""
+    runtime = _gateway_runtime_state(agent_id)
+    if runtime is not None:
+        return runtime[0], runtime[1], ""
+    text = _read_gateway_status_text(agent_id)
+    ok, msg = _interpret_gateway_status(text)
+    return ok, msg, text
+
+
 def _verify_gateway_running(agent_id: str) -> str:
-    last_text = ""
+    ok, msg, last_text = False, "", ""
     for attempt in range(_GATEWAY_STATUS_POLL_ATTEMPTS):
         if attempt:
             time.sleep(_GATEWAY_STATUS_POLL_INTERVAL_SEC)
-        last_text = _read_gateway_status_text(agent_id)
-        ok, msg = _interpret_gateway_status(last_text)
+        ok, msg, last_text = _gateway_state(agent_id)
         if ok:
             return msg
-    _ok, msg = _interpret_gateway_status(last_text)
+    if not last_text:
+        last_text = _read_gateway_status_text(agent_id)
     raise ProfileOpFailed(
         f"Gateway did not start: {msg}",
         details={"status": last_text[:2000]},

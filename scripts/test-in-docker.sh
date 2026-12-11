@@ -29,15 +29,32 @@
 #                  Default: a sibling "ClawTeam" dir next to this repo.
 #   CSFLOW_TEST_IMAGE  Image tag (default: csflow-test:latest).
 #   CSFLOW_TEST_IMAGE_MAX_AGE_DAYS  Full rebuild once the image is this old (default: 7).
-#   CSFLOW_TEST_NODE_VERSION  Node linux-x64 tarball pin (default: 22.23.2).
+#   CSFLOW_TEST_NODE_VERSION  Node linux tarball pin (default: 22.23.2); the
+#                  x64 / arm64 build is picked from the Docker daemon's arch.
 set -euo pipefail
 
 # Host-side Node 22 fetch. Official tarball first, then mirrors; resume
 # retries so a 50–100 KB/s link can finish a ~30MB file. Checksum is
 # verified here so the Dockerfile only unpacks.
 NODE_VERSION="${CSFLOW_TEST_NODE_VERSION:-22.23.2}"
-NODE_TARBALL="node-v${NODE_VERSION}-linux-x64.tar.xz"
 NODE_CACHE_DIR="${CSFLOW_TEST_NODE_CACHE:-${TMPDIR:-/tmp}/csflow-test-node}"
+
+# macOS ships `shasum`, not GNU `sha256sum`.
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{ print $1 }'
+  else
+    shasum -a 256 "$1" | awk '{ print $1 }'
+  fi
+}
+
+# Node arch for the image: Docker on Apple Silicon builds arm64 Linux images.
+docker_node_arch() {
+  case "$($DOCKER info --format '{{.Architecture}}' 2>/dev/null || true)" in
+    aarch64|arm64) echo "arm64" ;;
+    *) echo "x64" ;;
+  esac
+}
 
 fetch_url_resumable() {
   local dest="$1" url="$2"
@@ -70,6 +87,9 @@ fetch_first_ok() {
 
 stage_node_tarball() {
   local dest_dir="$1"
+  local node_arch
+  node_arch="$(docker_node_arch)"
+  local NODE_TARBALL="node-v${NODE_VERSION}-linux-${node_arch}.tar.xz"
   local cache="${NODE_CACHE_DIR}/${NODE_TARBALL}"
   local sums="${NODE_CACHE_DIR}/SHASUMS256-${NODE_VERSION}.txt"
   mkdir -p "$NODE_CACHE_DIR"
@@ -88,16 +108,16 @@ stage_node_tarball() {
 
   actual=""
   if [[ -s "$cache" ]]; then
-    actual="$(sha256sum "$cache" | awk '{ print $1 }')"
+    actual="$(sha256_of "$cache")"
   fi
   if [[ "$actual" != "$expected" ]]; then
-    echo "Downloading Node ${NODE_VERSION} linux-x64 tarball on the host..."
+    echo "Downloading Node ${NODE_VERSION} linux-${node_arch} tarball on the host..."
     fetch_first_ok "$cache" \
       "https://cdn.npmmirror.com/binaries/node/v${NODE_VERSION}/${NODE_TARBALL}" \
       "https://mirrors.cloud.tencent.com/nodejs-release/v${NODE_VERSION}/${NODE_TARBALL}" \
       "https://nodejs.org/dist/v${NODE_VERSION}/${NODE_TARBALL}" \
       || { echo "ERROR: failed to download ${NODE_TARBALL}" >&2; return 1; }
-    actual="$(sha256sum "$cache" | awk '{ print $1 }')"
+    actual="$(sha256_of "$cache")"
     [[ "$actual" == "$expected" ]] || {
       echo "ERROR: ${NODE_TARBALL} sha256 mismatch (got ${actual}, want ${expected})" >&2
       rm -f "$cache"
@@ -138,7 +158,10 @@ age_rebuild_flags() {
   local max_days="${CSFLOW_TEST_IMAGE_MAX_AGE_DAYS:-7}" created created_s
   created="$($DOCKER image inspect -f '{{.Created}}' "$IMAGE" 2>/dev/null || true)"
   [[ -n "$created" ]] || return 0
-  created_s="$(date -d "$created" +%s 2>/dev/null || true)"
+  # GNU date parses RFC3339 directly; BSD date (macOS) needs an explicit format.
+  created_s="$(date -d "$created" +%s 2>/dev/null \
+    || date -u -j -f '%Y-%m-%dT%H:%M:%S' "${created%%.*}" +%s 2>/dev/null \
+    || true)"
   [[ -n "$created_s" ]] || return 0
   if (( ( $(date +%s) - created_s ) / 86400 >= max_days )); then
     echo "Test image is older than ${max_days} days: rebuilding from scratch." >&2
@@ -180,7 +203,8 @@ if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
     BUILD_OPTS+=(--network host)
   fi
   # shellcheck disable=SC2046  # word-split the optional flags on purpose
-  $DOCKER build "${BUILD_OPTS[@]}" $(age_rebuild_flags) -t "$IMAGE" "$CTX"
+  # ${arr[@]+…}: bash 3.2 (macOS) treats an empty array as unbound under set -u.
+  $DOCKER build ${BUILD_OPTS[@]+"${BUILD_OPTS[@]}"} $(age_rebuild_flags) -t "$IMAGE" "$CTX"
 fi
 
 status=0

@@ -549,6 +549,9 @@ def _launchd_plist_bytes(
         ],
         "RunAtLoad": True,
         "KeepAlive": True,
+        # Same stop budget as systemd's TimeoutStopSec: launchd's 20s default
+        # can SIGKILL the pre-stop drain before live runs are parked as paused.
+        "ExitTimeOut": 30,
         "WorkingDirectory": str(Path.home()),
         "EnvironmentVariables": _runtime_environment_map(runtime_bin_dir=runtime_bin_dir),
         "StandardOutPath": str(logs_dir / f"{service_name()}.out.log"),

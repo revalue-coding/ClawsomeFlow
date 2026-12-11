@@ -177,6 +177,7 @@ def test_ensure_launchd_service_file_writes_plist(monkeypatch, tmp_path: Path) -
     assert data["Label"] == "dev.clawsomeflow.csflow"
     assert data["RunAtLoad"] is True
     assert data["KeepAlive"] is True
+    assert data["ExitTimeOut"] == 30
     assert data["ProgramArguments"] == [
         "/Users/test/.local/bin/csflow",
         "serve",

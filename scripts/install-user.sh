@@ -590,13 +590,22 @@ health_check() {
     fi
     sleep 1
   done
-  warn "Recent service logs (if systemd user unit is active):"
-  if [[ "${IS_MACOS}" != "1" ]] && command -v journalctl >/dev/null; then
-    journalctl --user -u csflow -n 30 --no-pager 2>/dev/null || true
+  local log_hint
+  if [[ "${IS_MACOS}" == "1" ]]; then
+    local launchd_err_log="${CSFLOW_LAUNCHD_LOG_DIR:-${HOME}/Library/Logs/ClawsomeFlow}/csflow.err.log"
+    warn "Recent service logs (${launchd_err_log}):"
+    tail -n 30 "${launchd_err_log}" 2>/dev/null || true
+    log_hint="tail -n 50 '${launchd_err_log}'"
+  else
+    warn "Recent service logs (if systemd user unit is active):"
+    if command -v journalctl >/dev/null; then
+      journalctl --user -u csflow -n 30 --no-pager 2>/dev/null || true
+    fi
+    log_hint="journalctl --user -u csflow -n 50 --no-pager"
   fi
   fail "Service started but health check failed after ${attempts}s: ${health_url}
 Hint: run '${VENV_BIN}/csflow doctor' and inspect logs with:
-  journalctl --user -u csflow -n 50 --no-pager"
+  ${log_hint}"
 }
 
 print_deployed_version() {

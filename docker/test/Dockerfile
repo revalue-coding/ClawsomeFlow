@@ -17,8 +17,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # Node 22 for the real openclaw CLI (public npm package, no auth to install).
-# The linux-x64 tarball is fetched + sha256-verified on the *host* by
-# scripts/test-in-docker.sh (official dist, then npmmirror / Tencent).
+# The linux tarball (x64 or arm64, matching the Docker daemon) is fetched +
+# sha256-verified on the *host* by scripts/test-in-docker.sh (official dist,
+# then npmmirror / Tencent).
 # Doing it outside `docker build` avoids NodeSource apt's 38MB Cloudflare
 # .deb, which times out on restricted networks.
 COPY node.tar.xz /tmp/node.tar.xz

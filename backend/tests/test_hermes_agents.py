@@ -556,6 +556,73 @@ def test_interpret_gateway_status_startup_issue() -> None:
     assert "token already in use" in msg
 
 
+def test_interpret_gateway_status_macos_launchd() -> None:
+    supervised = (
+        "✓ Service definition matches the current Hermes install\n"
+        "✓ Gateway is supervised by launchd (PID 4242)\n"
+        "  Auto-start at login and auto-restart on crash are available.\n"
+    )
+    assert svc._interpret_gateway_status(supervised)[0] is True
+    fallback = (
+        "⚠ Gateway service is registered but launchd is not supervising it\n"
+        "✓ Detached fallback process is running (PID 4242)\n"
+    )
+    assert svc._interpret_gateway_status(fallback)[0] is True
+    ok, msg = svc._interpret_gateway_status(
+        "✗ Gateway service is not loaded\n  Run: hermes gateway start\n"
+    )
+    assert ok is False
+    assert "not loaded" in msg
+
+
+def _write_gateway_state(home: Path, agent_id: str, **state: object) -> None:
+    profile = home / "profiles" / agent_id
+    profile.mkdir(parents=True, exist_ok=True)
+    (profile / "gateway_state.json").write_text(json.dumps(state), encoding="utf-8")
+
+
+def test_gateway_runtime_state_file_wins_over_status_text(
+    hermes_home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A live gateway recorded in gateway_state.json counts as running whatever
+    the service manager prints (here: wording none of the markers know)."""
+    import os
+
+    _write_gateway_state(hermes_home, "helper", gateway_state="running", pid=os.getpid())
+    statuses: list[str] = []
+
+    def _fake_profile(agent_id: str, args: list[str], **_kw):  # noqa: ANN001
+        if args == ["gateway", "status"]:
+            statuses.append(agent_id)
+            return 0, "some future service manager wording\n", ""
+        return 0, "", ""
+
+    monkeypatch.setattr(svc, "_hermes_profile", _fake_profile)
+    assert "running" in svc.start_gateway("helper")
+    assert statuses == []
+
+
+def test_gateway_runtime_state_dead_pid_or_startup_failure_is_not_running(
+    hermes_home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _write_gateway_state(hermes_home, "helper", gateway_state="running", pid=2**22 + 12345)
+    assert svc._gateway_runtime_state("helper") == (False, "gateway process is not running")
+
+    _write_gateway_state(
+        hermes_home, "helper",
+        gateway_state="startup_failed", exit_reason="telegram: token already in use",
+    )
+
+    def _fake_profile(agent_id: str, args: list[str], **_kw):  # noqa: ANN001
+        return 0, "✓ Gateway is supervised by launchd (PID 1)\n", ""
+
+    monkeypatch.setattr(svc, "_hermes_profile", _fake_profile)
+    monkeypatch.setattr(svc.time, "sleep", lambda _sec: None)
+    with pytest.raises(svc.ProfileOpFailed) as exc:
+        svc.start_gateway("helper")
+    assert "token already in use" in str(exc.value)
+
+
 def test_start_gateway_runs_install_then_start(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[tuple[list[str], dict[str, object]]] = []
 

@@ -114,7 +114,7 @@ def save_attachments(
     try:
         for raw_name, fh in entries:
             name = _dedupe_name(sanitize_attachment_name(raw_name), used_names)
-            used_names.add(name)
+            used_names.add(name.casefold())
             dest = ensure_within_root(target, name)
             size = _copy_limited(fh, dest)
             written_paths.append(dest)
@@ -178,13 +178,16 @@ def format_attachments_block(
 
 
 def _dedupe_name(name: str, used: set[str]) -> str:
-    if name not in used:
+    """*name*, or ``name-N.ext`` when taken. *used* holds casefolded names:
+    on a case-insensitive filesystem (macOS default) ``Report.pdf`` and
+    ``report.pdf`` are the same file."""
+    if name.casefold() not in used:
         return name
     stem, dot, ext = name.rpartition(".")
     base, suffix = (stem, f".{ext}") if dot else (name, "")
     for i in range(1, 1000):
         candidate = f"{base}-{i}{suffix}"
-        if candidate not in used:
+        if candidate.casefold() not in used:
             return candidate
     raise AttachmentError(  # pragma: no cover — needs 1000 duplicates
         "EXTERNAL_ATTACHMENTS_TOO_MANY", "could not derive a unique filename",

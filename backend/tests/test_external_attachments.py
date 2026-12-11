@@ -49,6 +49,24 @@ def test_save_attachments_writes_dedupes_and_reports() -> None:
     assert saved[0]["size"] == 3
 
 
+def test_save_attachments_dedupes_names_differing_only_in_case() -> None:
+    """macOS's default filesystem is case-insensitive: Report.pdf would
+    overwrite report.pdf if both kept their names."""
+    saved = save_attachments(
+        run_id="run-att-case", task_id="t1", nonce="n-1",
+        files=[
+            ("report.pdf", io.BytesIO(b"one")),
+            ("Report.pdf", io.BytesIO(b"two")),
+            ("Report-1.PDF", io.BytesIO(b"three")),
+        ],
+    )
+    names = [s["name"] for s in saved]
+    assert names == ["report.pdf", "Report-1.pdf", "Report-1-1.PDF"]
+    base = run_dir("run-att-case") / "attachments" / "t1" / "n-1"
+    assert (base / "report.pdf").read_bytes() == b"one"
+    assert (base / "Report-1.pdf").read_bytes() == b"two"
+
+
 def test_save_attachments_enforces_count_and_size(monkeypatch) -> None:
     too_many = [(f"f{i}.txt", io.BytesIO(b"x")) for i in range(MAX_ATTACHMENT_COUNT + 1)]
     with pytest.raises(AttachmentError) as exc:

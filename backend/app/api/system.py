@@ -6,7 +6,6 @@ import asyncio
 import json
 import os
 import re
-import shlex
 import shutil
 import subprocess
 import sys
@@ -17,7 +16,7 @@ from fastapi import APIRouter, Body, Depends, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic.alias_generators import to_camel
 
-from app import index_auth, paths, platform_wsl
+from app import paths, platform_wsl
 from app.api._auth import current_user
 from app.api.errors import ApiError
 from app.config import load_config
@@ -1253,11 +1252,7 @@ def _launch_self_upgrade(script_url: str) -> str:
     """
     log_path = paths.logs_dir() / "self-upgrade.log"
     log_path.parent.mkdir(parents=True, exist_ok=True)
-    # The hosted script sits behind basic auth: the fetch needs the pair on the
-    # curl command, and the script itself needs it in the environment for pip.
-    index_env = index_auth.child_env()
-    curl_auth = " ".join(shlex.quote(a) for a in index_auth.curl_auth_args())
-    inner = f"curl -fsSL {curl_auth} {script_url} | bash"
+    inner = f"curl -fsSL {script_url} | bash"
 
     if _use_systemd_run():
         argv = [
@@ -1268,12 +1263,6 @@ def _launch_self_upgrade(script_url: str) -> str:
             "csflow-self-upgrade",
             "--setenv",
             f"HOME={os.path.expanduser('~')}",
-        ]
-        # systemd-run starts from a clean environment, so nothing the service
-        # unit carries reaches the child implicitly.
-        for key, value in index_env.items():
-            argv += ["--setenv", f"{key}={value}"]
-        argv += [
             "bash",
             "-lc",
             f"{{ {inner} ; }} >>{str(log_path)!r} 2>&1",
@@ -1295,7 +1284,7 @@ def _launch_self_upgrade(script_url: str) -> str:
             stdout=log_handle,
             stderr=subprocess.STDOUT,
             start_new_session=True,
-            env={**os.environ, **index_env},
+            env=os.environ.copy(),
         )
     finally:
         log_handle.close()
