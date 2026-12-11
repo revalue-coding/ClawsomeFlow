@@ -842,12 +842,26 @@ def test_failure_criteria_default_empty_for_old_specs() -> None:
     assert dumped["failureCriteria"] == []
 
 
-def test_leader_summary_carries_no_failure_criteria() -> None:
-    task = FlowTask(
-        id="sum", owner_agent_id="leader", subject="Summary",
-        is_leader_summary=True, failure_criteria=["anything"],
-    )
-    assert task.failure_criteria == []
+def test_leader_dispatch_renders_flow_failure_criteria() -> None:
+    """On the summary task the criteria mean the WHOLE Flow failed: the leader
+    still completes and replies with the exact ``FAILED —`` prefix."""
+    task = _task(id="ts", owner="leader", is_summary=True)
+    task.failure_criteria = ["Fewer than 3 sources were found"]
+    leader = _agent(id="leader", leader=True)
+    msg = prompts.build_leader_dispatch(_ctx(agent=leader, task=task))
+    on_failure = msg.split("## On Failure", 1)[1]
+    assert "- Fewer than 3 sources were found" in on_failure
+    assert "WHOLE Flow" in on_failure
+    assert "`leader final reply: FAILED — `" in on_failure
+    assert "--status completed" in on_failure
+
+
+def test_leader_dispatch_without_criteria_still_defines_failed_reply() -> None:
+    task = _task(id="ts", owner="leader", is_summary=True)
+    leader = _agent(id="leader", leader=True)
+    msg = prompts.build_leader_dispatch(_ctx(agent=leader, task=task))
+    assert "The user also defined" not in msg
+    assert "`leader final reply: FAILED — `" in msg
 
 
 def test_human_and_remote_flow_tasks_carry_no_failure_criteria() -> None:

@@ -911,23 +911,38 @@ def _leader_completion_steps(ctx: DispatchContext) -> str:
         f"{next_no}. **End this turn**"
     )
 
+    criteria = [c.strip() for c in ctx.task.failure_criteria if c and c.strip()]
+    criteria_lines = (
+        "The user also defined the situations below as making the WHOLE Flow "
+        "fail. Judge them from the worker reports and your own checks; if ANY "
+        "of them occurred, the Flow failed:\n"
+        + "\n".join(f"- {c}" for c in criteria)
+        + "\n"
+        if criteria else ""
+    )
     return (
         "## Completion Checklist\n"
         + "\n".join(steps)
         + "\n\n"
         + "## On Failure (mandatory — do not skip)\n"
-        + "If you can't produce the deliverable for any reason (worker outputs "
-        + "missing / conflicting / tool failure / etc.), DO NOT leave the "
-        + "summary task pending — that stalls Run finalization. Instead:\n"
-        + "1. Commit whatever partial deliverable you can plus a `## Failure` "
-        + "section explaining what went wrong and which worker outputs were missing.\n"
+        + "The WHOLE Flow has failed if you can't produce the deliverable for any "
+        + "reason (worker outputs missing / conflicting / tool failure / etc.).\n"
+        + criteria_lines
+        + "A failed Flow still finishes: DO NOT leave the summary task pending "
+        + "(that stalls Run finalization) and do not stop halfway. Instead:\n"
+        + "1. Commit whatever deliverable you can plus a `## Failure` section "
+        + "explaining why the Flow failed (which situation occurred, which worker "
+        + "outputs were missing).\n"
         + f"2. `clawteam inbox send {team} {ctx.agent.id} "
-        + "\"leader final reply: FAILED — <one-line blocker and current status>\"`.\n"
+        + "\"leader final reply: FAILED — <one-line reason>\\n<your summary, "
+        + "including why the Flow failed>\"` — the message MUST start with the "
+        + "exact literal `leader final reply: FAILED — `. Never start a reply "
+        + "with `FAILED` when the Flow succeeded.\n"
         + "3. **VERY IMPORTANT: you MUST execute** "
         + f"`clawteam task update {team} {ct_task_id} --status completed` "
         + "(scheduler can then enter finalize).\n"
-        + "4. End your turn. The user will see your `## Failure` section in "
-        + "ClawsomeFlow's review UI and decide next steps."
+        + "4. End your turn. The run then ends with status `failed`, and the "
+        + "user sees your reason and `## Failure` section in ClawsomeFlow."
     )
 
 

@@ -89,6 +89,14 @@ must import the constants from here.
   restored + cleared in ``prepare_resume`` (继续执行). Safe default = absent
   (fresh controller starts with empty approval sets, so old runs load fine).
 
+* :data:`LEADER_FAILURE_KEY` — ``{"reason", "at"?, "base_status"?}``: the
+  leader's summary reply started with ``FAILED`` (the whole run failed by its
+  judgement). Written once the summary completes; every "finished normally"
+  terminal flip goes through :func:`settle_success_status`, which turns
+  ``completed*`` into ``failed`` and records the replaced status as
+  ``base_status`` (read by :func:`cleanup_terminal_status`). Old versions
+  ignore the key.
+
 NOTE: the string values are a persisted on-disk contract (existing user DBs
 contain them) — never rename the values, only the Python symbols.
 """
@@ -113,6 +121,7 @@ EXTERNAL_CALLBACK_SENT_KEY = "_csflow_external_callback_sent_at"
 PAUSE_STATE_KEY = "_csflow_pause_state"
 CHECKPOINT_STATE_KEY = "_csflow_checkpoint_state"
 FAILURE_GUIDANCE_KEY = "_csflow_failure_guidance"
+LEADER_FAILURE_KEY = "_csflow_leader_failure"
 
 #: Hard cap on the staged guidance text (prompt hygiene; the box is meant for a
 #: short instruction, not a document).
@@ -392,6 +401,65 @@ def clear_pause_state(run: Any) -> None:
         run.inputs = merged
 
 
+def write_leader_failure(run: Any, *, reason: str, at: str | None = None) -> None:
+    """Record that the leader judged the whole run failed (summary ``FAILED``)."""
+    blob: dict[str, Any] = {"reason": (reason or "").strip()[:2000]}
+    if at:
+        blob["at"] = at
+    merged = dict(getattr(run, "inputs", None) or {})
+    merged[LEADER_FAILURE_KEY] = blob
+    run.inputs = merged
+
+
+def read_leader_failure(run: Any) -> dict[str, Any] | None:
+    """The leader's failure verdict ``{reason, at?, base_status?}``, or None."""
+    raw = (getattr(run, "inputs", None) or {}).get(LEADER_FAILURE_KEY)
+    return dict(raw) if isinstance(raw, dict) else None
+
+
+def settle_success_status(run: Any, status: Any) -> Any:
+    """Final status for a run whose orchestration finished normally.
+
+    A ``completed`` / ``completed_with_conflicts`` run the leader judged failed
+    ends ``failed``; the status it would otherwise have had is kept in the
+    verdict as ``base_status`` so cleanup and the PR module still treat it as
+    a normal finish (:func:`cleanup_terminal_status`). Anything else passes
+    through unchanged.
+    """
+    from app.models import RunStatus
+
+    value = getattr(status, "value", status)
+    if value not in (RunStatus.completed.value, RunStatus.completed_with_conflicts.value):
+        return status
+    verdict = read_leader_failure(run)
+    if verdict is None:
+        return status
+    verdict["base_status"] = value
+    merged = dict(getattr(run, "inputs", None) or {})
+    merged[LEADER_FAILURE_KEY] = verdict
+    run.inputs = merged
+    return RunStatus.failed
+
+
+def cleanup_terminal_status(run: Any) -> Any:
+    """Status that worktree / team cleanup and the PR module should act on.
+
+    A leader-judged failure is a normal finish as far as the workspace goes:
+    keep conflict worktrees, pending-PR worktrees and the team-cleanup policy
+    exactly as the underlying ``completed*`` status would.
+    """
+    from app.models import RunStatus
+
+    status = getattr(run, "status", None)
+    if getattr(status, "value", status) != RunStatus.failed.value:
+        return status
+    base = str((read_leader_failure(run) or {}).get("base_status") or "")
+    try:
+        return RunStatus(base) if base else status
+    except ValueError:
+        return status
+
+
 def write_failure_guidance(
     run: Any, *, task_id: str, text: str, at: str | None = None,
 ) -> bool:
@@ -504,6 +572,7 @@ __all__ = [
     "EXTERNAL_CALLBACK_SENT_KEY",
     "FAILURE_GUIDANCE_KEY",
     "FAILURE_GUIDANCE_MAX_CHARS",
+    "LEADER_FAILURE_KEY",
     "PAUSE_STATE_KEY",
     "PAUSE_REASON_USER",
     "PAUSE_REASON_FAILURE",
@@ -518,6 +587,7 @@ __all__ = [
     "clear_checkpoint_state",
     "clear_failure_guidance",
     "clear_pause_state",
+    "cleanup_terminal_status",
     "coalesce_reverted_merge_markers",
     "pause_reason_outranks",
     "pause_reason_rank",
@@ -527,10 +597,13 @@ __all__ = [
     "read_failed_auto_merge_agent_ids",
     "read_run_pr_records",
     "read_failure_guidance",
+    "read_leader_failure",
     "read_pause_state",
     "run_is_unattended",
+    "settle_success_status",
     "write_checkpoint_state",
     "write_dev_pr_failed_agent_ids",
     "write_failure_guidance",
+    "write_leader_failure",
     "write_pause_state",
 ]

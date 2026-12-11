@@ -466,6 +466,16 @@ export interface RunSummary {
    * always unattended).
    */
   delegateOrigin?: RunDelegateOrigin | null;
+  /** Present when the leader judged the whole run failed (summary reply
+   *  "FAILED — …"); the run then ends with status "failed". */
+  leaderFailure?: RunLeaderFailure | null;
+}
+
+export interface RunLeaderFailure {
+  reason: string;
+  /** Status the run would otherwise have had; empty until terminal. */
+  baseStatus: string;
+  at?: string | null;
 }
 
 export interface PendingMerge {

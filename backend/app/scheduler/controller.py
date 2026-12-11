@@ -126,8 +126,10 @@ from app.scheduler.run_metadata import (
     read_failure_guidance,
     read_pause_state,
     run_is_unattended,
+    settle_success_status,
     write_checkpoint_state,
     write_dev_pr_failed_agent_ids,
+    write_leader_failure,
     write_pause_state,
 )
 from app.scheduler.sessions.base import (
@@ -142,6 +144,7 @@ from app.scheduler.sessions.tmux_live import (
 )
 from app.scheduler.sessions.tmux_ready import tmux_capture_pane, wait_shell_ready
 from app.services import subprocess_registry
+from app.services.run_report import leader_failure_reason, leader_report_from_history
 from app.storage import StorageBackend, get_storage
 from app.user_context import get_request_user, set_request_user
 from app.worktree.audit import run_post_task_audit
@@ -5625,8 +5628,8 @@ class RunController:
     def _post_complaint_terminal_status(self) -> RunStatus:
         marker = str((self.run.inputs or {}).get(_POST_COMPLAINT_STATUS_KEY) or "")
         if marker == RunStatus.completed_with_conflicts.value:
-            return RunStatus.completed_with_conflicts
-        return RunStatus.completed
+            return settle_success_status(self.run, RunStatus.completed_with_conflicts)
+        return settle_success_status(self.run, RunStatus.completed)
 
     # ── dispatch context composition ─────────────────────────────────
 
@@ -6277,6 +6280,8 @@ class RunController:
                 passed=self._checkpoint_passed_tasks,
                 summaries=self._checkpoint_approved_summaries,
             )
+        if not pausing and not self._cancel_evt.is_set():
+            self._record_leader_verdict()
         ipt = FinalizeInput(
             run=self.run, flow=self.flow, agents=list(self._agents.values()),
             leader_agent_id=self._leader_id,
@@ -6306,6 +6311,34 @@ class RunController:
         except Exception as exc:
             logger.warning("run_persist_after_finalize_failed", error=str(exc))
         return res.final_status
+
+    def _record_leader_verdict(self) -> None:
+        """Mark the run as failed-by-leader when the summary reply says ``FAILED``.
+
+        Only the leader's own ``leader final reply:`` messages count — never a
+        worker's ``FAILED:<task>`` line. The run still finishes normally; the
+        verdict decides its final status (``settle_success_status``).
+        """
+        book = self._tasks.get(self._leader_summary_task_id or "")
+        if book is None or book.state != _TaskState.completed:
+            return
+        replies = [
+            item for item in self._worker_report_history
+            if item.get("from_agent") == self._leader_id
+            and str(item.get("summary") or "").strip().lower().startswith("leader final reply:")
+        ]
+        reason = leader_failure_reason(leader_report_from_history(replies))
+        if reason is None:
+            return
+        write_leader_failure(
+            self.run, reason=reason, at=datetime.now(timezone.utc).isoformat(),
+        )
+        self._emit_event(
+            "run_leader_failed",
+            agent_id=self._leader_id,
+            task_id=self._leader_summary_task_id,
+            payload={"reason": reason},
+        )
 
     # ── terminal check + outcome ─────────────────────────────────────
 

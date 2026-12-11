@@ -723,8 +723,10 @@ class FlowTask(_ApiBase):
     # User-listed situations in which the executor must treat this task as
     # failed / not executable. Rendered into the dispatch's On Failure section
     # (local agents) or the result-submission section (webhook), so reporting
-    # one pauses the Flow. Not carried by the leader summary task (its failure
-    # reply does not pause) or human / remote-Flow nodes (FlowSpec clears it).
+    # one pauses the Flow. On the leader summary task they mean "the whole Flow
+    # failed": the leader still finishes and replies ``FAILED — …``, and the
+    # run ends ``failed`` instead of pausing. Human / remote-Flow nodes carry
+    # none (FlowSpec clears it).
     failure_criteria: list[str] = Field(default_factory=list)
     # Remote Flows started (never awaited) once this task completes.
     derived_flows: list[DerivedFlow] = Field(default_factory=list)
@@ -772,8 +774,6 @@ class FlowTask(_ApiBase):
             raise ValueError(
                 "leader summary task cannot enable requires_human_checkpoint"
             )
-        if self.is_leader_summary and self.failure_criteria:
-            object.__setattr__(self, "failure_criteria", [])
         derived_ids = [d.id for d in self.derived_flows]
         if len(derived_ids) != len(set(derived_ids)):
             raise ValueError(f"task {self.id!r}: derived flow ids must be unique")

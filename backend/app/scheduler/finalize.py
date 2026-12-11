@@ -67,10 +67,12 @@ from app.scheduler.run_metadata import (
     POST_COMPLAINT_STATUS_KEY,
     POST_REVIEW_TERMINAL_STATUS_KEY,
     PRESERVE_WORKTREE_AGENT_IDS_KEY,
+    cleanup_terminal_status,
     read_dev_pr_failed_agent_ids,
     read_failed_auto_merge_agent_ids,
     read_run_pr_records,
     run_is_unattended,
+    settle_success_status,
 )
 from app.storage import StorageBackend
 from app.user_context import get_request_user, set_request_user
@@ -216,9 +218,9 @@ async def finalize_run(
         # ``completed``. Execution *mode* (normal/easy/dev) is untouched — a dev
         # unattended run still merges per-task and records dev_pending_pr below.
         if run_is_unattended(ipt.run):
-            out.final_status = RunStatus.completed
+            out.final_status = settle_success_status(ipt.run, RunStatus.completed)
             out.detail = "unattended run: in-task self-merge; review + complaint skipped"
-            ipt.run.status = RunStatus.completed
+            ipt.run.status = out.final_status
             ipt.run.pending_merges = None
             merged_inputs = dict(ipt.run.inputs or {})
             merged_inputs.pop(_POST_COMPLAINT_STATUS_KEY, None)
@@ -556,9 +558,10 @@ async def perform_manual_merge(
         if not run.pending_merges:
             run.pending_merges = None
             if terminalize_when_resolved:
-                run.status = (
+                run.status = settle_success_status(
+                    run,
                     RunStatus.completed_with_conflicts if not ok
-                    else RunStatus.completed
+                    else RunStatus.completed,
                 )
                 if run.finished_at is None:
                     run.finished_at = datetime.now(timezone.utc)
@@ -1202,7 +1205,9 @@ async def _maybe_cleanup_team_after_terminal(
     """Run ``team_cleanup`` when policy allows and run is terminal."""
     if run.status not in _TERMINAL_STATUSES:
         return False
-    abnormal_terminal = run.status in {
+    # A leader-judged failure finished normally: clean up like its base status.
+    status = cleanup_terminal_status(run)
+    abnormal_terminal = status in {
         RunStatus.complaint_failed,
         RunStatus.failed,
         RunStatus.aborted,
@@ -1248,7 +1253,7 @@ async def _maybe_cleanup_team_after_terminal(
     failed_auto_merge_ids = (
         set() if abnormal_terminal else read_failed_auto_merge_agent_ids(run)
     )
-    preserve_due_to_conflicts = run.status == RunStatus.completed_with_conflicts
+    preserve_due_to_conflicts = status == RunStatus.completed_with_conflicts
     if preserve_worktree_dirs or preserve_due_to_conflicts or dev_pending_pr_ids or failed_auto_merge_ids:
         combined_preserve = (
             preserved_agent_ids | dev_pending_pr_ids | failed_auto_merge_ids

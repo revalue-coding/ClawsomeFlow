@@ -4510,7 +4510,9 @@ function TaskFormBody({
           <div className="md:col-span-2">
             <label className="label">{t("flowEditor.taskFields.failureCriteria")}</label>
             <p className="mb-2 text-xs text-ink-500">
-              {t("flowEditor.taskFields.failureCriteriaHint")}
+              {isSummary
+                ? t("flowEditor.taskFields.failureCriteriaHintSummary")
+                : t("flowEditor.taskFields.failureCriteriaHint")}
             </p>
             <div className="space-y-2">
               {(row.failureCriteria ?? []).map((item, idx) => (
@@ -6110,13 +6112,12 @@ function isRemoteFlowRow(row: Pick<TaskRow, "ownerKind" | "externalChannel">): b
   return row.ownerKind === "external" && row.externalChannel === "remote_csflow";
 }
 
-/** Failure criteria are for agent executors only: the leader summary's failure
- *  does not pause the Flow, a person judges for themselves, and a remote Flow
- *  takes no instructions. */
+/** Failure criteria are for agent executors only: a person judges for
+ *  themselves and a remote Flow takes no instructions. On the leader summary
+ *  they mean the whole Flow failed (the run ends "failed" instead of pausing). */
 function rowUsesFailureCriteria(
   row: Pick<TaskRow, "ownerKind" | "externalChannel" | "isLeaderSummary">,
 ): boolean {
-  if (row.isLeaderSummary) return false;
   return !(
     row.ownerKind === "external"
     && (row.externalChannel === "human" || row.externalChannel === "remote_csflow")

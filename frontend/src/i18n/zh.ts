@@ -494,6 +494,7 @@ const zh = {
       remoteFlowNoBrief: "远程 Flow 按它自己的总体目标和各节点说明执行，委托时只填写它声明的参数字段，不附带任何额外说明或输出要求。",
       failureCriteria: "任务失败判定（可选）",
       failureCriteriaHint: "列出你认为此任务应被判定为“失败”或“无法执行”的场景，如果场景发生，Agent会自动将节点暂停，问题修复后可再次执行",
+      failureCriteriaHintSummary: "列出你认为整个执行流应被判定为“失败”的场景，如果场景发生，leader 会照常完成汇总并在汇总中说明原因，执行流结束后状态为“失败”；被其他 Flow 远程调用时，调用方会在该节点处暂停",
       failureCriteriaPlaceholder: "例如：测试覆盖率低于 80%",
       failureCriteriaAdd: "添加场景",
       failureCriteriaRemove: "删除",
@@ -830,6 +831,7 @@ const zh = {
   },
   runDetail: {
     title: "Run 详情",
+    leaderFailure: "Leader 判定本次执行流失败：{{reason}}（执行流照常结束，最终状态为“失败”，详见 leader 汇总）",
     derivedFlows: {
       cardTitle: "派生流程",
       cardHint: "节点完成后自动启动的远程流程（只负责启动，不等待结果）。",

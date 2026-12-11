@@ -99,8 +99,10 @@ from app.scheduler.run_metadata import (
     REVERTED_MERGE_AGENT_IDS_KEY,
     UNATTENDED_KEY,
     append_run_pr_record,
+    cleanup_terminal_status,
     read_delegate_origin,
     read_dev_pr_failed_agent_ids,
+    read_leader_failure,
     read_pause_state,
     read_run_pr_records,
     write_dev_pr_failed_agent_ids,
@@ -213,6 +215,27 @@ class RunPauseView(_CamelModel):
     at: str | None = None
 
 
+class RunLeaderFailureView(_CamelModel):
+    """The leader judged the whole run failed (its summary reply began ``FAILED``)."""
+
+    reason: str = ""
+    #: The status the run would have had otherwise (``completed`` /
+    #: ``completed_with_conflicts``); empty until the run is terminal.
+    base_status: str = ""
+    at: str | None = None
+
+
+def _to_leader_failure_view(r: FlowRun) -> RunLeaderFailureView | None:
+    verdict = read_leader_failure(r)
+    if verdict is None:
+        return None
+    return RunLeaderFailureView(
+        reason=str(verdict.get("reason") or ""),
+        base_status=str(verdict.get("base_status") or ""),
+        at=(str(verdict["at"]) if verdict.get("at") else None),
+    )
+
+
 class RunDelegateOriginView(_CamelModel):
     """Who delegated this run to us (``POST /api/external/delegate``).
 
@@ -246,6 +269,9 @@ class RunSummary(_CamelModel):
     #: the Run detail page. A delegated run is always unattended, so the WebUI
     #: can explain the skipped human phases from this field alone.
     delegate_origin: RunDelegateOriginView | None = None
+    #: Present when the leader judged the run failed — shown from the review /
+    #: complaint phases on, and explains a ``failed`` terminal status.
+    leader_failure: RunLeaderFailureView | None = None
 
 
 class PendingMergeView(_CamelModel):
@@ -657,6 +683,7 @@ def _to_summary(r: FlowRun) -> RunSummary:
         is_scheduled=bool(r.is_scheduled),
         pause=pause_view,
         delegate_origin=_to_delegate_origin_view(r),
+        leader_failure=_to_leader_failure_view(r),
     )
 
 
@@ -766,6 +793,7 @@ def _to_detail(r: FlowRun, *, flow: Flow | None, cfg: Config) -> RunDetail:
         is_scheduled=bool(r.is_scheduled),
         pause=pause_view,
         delegate_origin=_to_delegate_origin_view(r),
+        leader_failure=_to_leader_failure_view(r),
         pending_merges=pending,
         clawteam_board_url=_board_url(r.team_name, cfg),
         spec_snapshot=spec_snapshot,
@@ -1693,7 +1721,11 @@ def get_run_result(
         rows = storage.event_list(run_id=run.id, since_id=None, limit=500)
         report = extract_leader_report(rows)
         if status_val not in _SUCCESS_RUN_STATUSES:
-            reason = _terminal_reason_from_events(rows)
+            verdict = read_leader_failure(run)
+            reason = (
+                str(verdict.get("reason") or "") or None if verdict
+                else _terminal_reason_from_events(rows)
+            )
     return RunResultView(
         run_id=run.id,
         status=_status_str(status_val),
@@ -2597,7 +2629,7 @@ def _ensure_pending_pr_actionable(run: FlowRun) -> None:
     During ``complaint_processing`` headless fix agents run with worktrees as
     cwd; user merge/PR/discard actions must not race them.
     """
-    if run.status not in _PR_MODULE_ACTIONABLE_STATUSES:
+    if cleanup_terminal_status(run) not in _PR_MODULE_ACTIONABLE_STATUSES:
         raise ApiError(
             "PR_NOT_ACTIONABLE",
             f"pending-PR actions are not available in status {_status_str(run.status)}",
@@ -2697,7 +2729,7 @@ async def list_pending_prs(
     # terminals. Abnormal terminals (aborted / failed / complaint_failed /
     # orphaned) stay hidden because termination force-cleans all worktrees
     # even if a stale marker lingers in run.inputs.
-    if run.status not in _PR_MODULE_VISIBLE_STATUSES:
+    if cleanup_terminal_status(run) not in _PR_MODULE_VISIBLE_STATUSES:
         return PendingPrListView()
     pending_ids = _list_dev_pending_pr_agent_ids(run)
     if not pending_ids:
@@ -3073,7 +3105,7 @@ def _flow_easy_or_dev_mode(flow: Flow | None) -> bool:
 
 
 def _ensure_failed_auto_merge_actionable(run: FlowRun) -> None:
-    if run.status not in _PR_MODULE_ACTIONABLE_STATUSES:
+    if cleanup_terminal_status(run) not in _PR_MODULE_ACTIONABLE_STATUSES:
         raise ApiError(
             "AUTO_MERGE_NOT_ACTIONABLE",
             f"failed auto-merge actions are not available in status "
@@ -3101,7 +3133,7 @@ async def list_failed_auto_merges(
     if run is None:
         raise ApiError("NOT_FOUND", f"run {run_id!r} not found", status_code=404)
     _ensure_owner(run, user)
-    if run.status not in _PR_MODULE_VISIBLE_STATUSES:
+    if cleanup_terminal_status(run) not in _PR_MODULE_VISIBLE_STATUSES:
         return PendingPrListView()
     pending_ids = _list_failed_auto_merge_agent_ids(run)
     if not pending_ids:

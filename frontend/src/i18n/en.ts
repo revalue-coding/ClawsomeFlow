@@ -499,6 +499,7 @@ const en = {
       remoteFlowNoBrief: "A remote Flow runs on its own overall goal and node instructions. Delegating only fills the param fields it declares — no extra instructions or output requirements are sent.",
       failureCriteria: "Task failure criteria (optional)",
       failureCriteriaHint: "List the situations in which this task should be judged \"failed\" or \"not executable\". If one occurs, the Agent pauses the node automatically; once the problem is fixed it can run again.",
+      failureCriteriaHintSummary: "List the situations in which the whole Flow should be judged \"failed\". If one occurs, the leader still finishes the summary and explains why; the run then ends as \"Failed\", and a Flow that called this one remotely pauses at that node.",
       failureCriteriaPlaceholder: "e.g. Test coverage below 80%",
       failureCriteriaAdd: "Add situation",
       failureCriteriaRemove: "Remove",
@@ -845,6 +846,7 @@ const en = {
   },
   runDetail: {
     title: "Run Details",
+    leaderFailure: "The leader judged this run failed: {{reason}} (the run finishes as usual and ends as \"Failed\"; see the leader summary)",
     derivedFlows: {
       cardTitle: "Derived flows",
       cardHint: "Remote Flows started automatically when a node completed (started only, results are not awaited).",

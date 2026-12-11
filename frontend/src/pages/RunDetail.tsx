@@ -861,6 +861,12 @@ export function RunDetail() {
     (run.status === "complaint_processing" && Boolean(complaintNotice));
   const boardHint = t("runDetail.boardHint").trim();
   const runPaused = run.status === "paused";
+  // A leader-judged failure finished normally: its post-run modules (run diff,
+  // PR / failed-merge cards) behave like the status it would otherwise have had.
+  const postRunStatus: string =
+    run.status === "failed" && run.leaderFailure?.baseStatus
+      ? run.leaderFailure.baseStatus
+      : run.status;
   const pausedUiLock =
     "pointer-events-none select-none opacity-45 grayscale-[35%] transition-opacity";
 
@@ -884,6 +890,11 @@ export function RunDetail() {
                 sourceRun: run.delegateOrigin.sourceRunId || "—",
                 sourceTask: run.delegateOrigin.sourceTaskId || "—",
               })}
+            </p>
+          )}
+          {run.leaderFailure && (
+            <p className="rounded-md border border-rose-200 bg-rose-50 px-3 py-2 text-sm text-rose-800">
+              {t("runDetail.leaderFailure", { reason: run.leaderFailure.reason || "—" })}
             </p>
           )}
           <div className="flex items-center gap-3 text-sm text-ink-500">
@@ -1462,7 +1473,7 @@ export function RunDetail() {
       {RUN_DIFF_VISIBLE.has(run.status) && (
         <RunDiffCard
           runId={run.id}
-          runStatus={run.status}
+          runStatus={postRunStatus}
           refreshToken={runDiffRefresh}
           devMode={getDevMode(run.specSnapshot)}
         />
@@ -1473,7 +1484,7 @@ export function RunDetail() {
       {POST_RUN_MODULES_VISIBLE.has(run.status) && (
         <FailedAutoMergeCard
           runId={run.id}
-          runStatus={run.status}
+          runStatus={postRunStatus}
           onMerged={() => setRunDiffRefresh((v) => v + 1)}
         />
       )}
@@ -1481,7 +1492,7 @@ export function RunDetail() {
       {POST_RUN_MODULES_VISIBLE.has(run.status) && (
         <PendingPrCard
           runId={run.id}
-          runStatus={run.status}
+          runStatus={postRunStatus}
           onMerged={() => setRunDiffRefresh((v) => v + 1)}
         />
       )}

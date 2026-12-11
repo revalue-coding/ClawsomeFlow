@@ -6496,3 +6496,54 @@ def test_derived_flow_prompt_asks_only_for_unfilled_fields(fake_lookup) -> None:
     assert target.derived is True
     assert target.downstream_task_id == "derived-a"
     assert target.param_fields == ("city", "empty")
+
+
+# ── leader-judged run failure ------------------------------------------
+
+
+def _leader_verdict_controller(fake_lookup, history: list[dict[str, str]]) -> RunController:
+    spec = _make_spec()
+    run = _persist_flow_and_run(spec)
+    rc = RunController(
+        run=run, spec=spec, flow_description="demo",
+        worktree_lookup=fake_lookup,
+        session_factory=lambda a: _RecordingSession(
+            agent=a, team_name=run.team_name, run_id=run.id,
+        ),
+        snapshot_provider=None, leader_inbox_provider=None,
+    )
+    for book in rc._tasks.values():
+        book.state = _TaskState.completed
+    rc._worker_report_history = list(history)
+    return rc
+
+
+def test_leader_failed_reply_marks_run_failed_at_the_end(fake_lookup) -> None:
+    from app.scheduler.run_metadata import read_leader_failure
+
+    rc = _leader_verdict_controller(fake_lookup, [
+        {"task_id": "t1", "from_agent": "alice", "summary": "task t1 done: ok"},
+        {"task_id": "ts", "from_agent": "leader",
+         "summary": "leader final reply: FAILED — fewer than 3 sources\n## Failure\n..."},
+    ])
+    rc._record_leader_verdict()
+
+    assert read_leader_failure(rc.run)["reason"] == "fewer than 3 sources"
+    assert [e.payload["reason"] for e in _events_of(rc.run.id, "run_leader_failed")] == [
+        "fewer than 3 sources",
+    ]
+    # The complaint phase ends like any other run — then the verdict applies.
+    assert rc._post_complaint_terminal_status() == RunStatus.failed
+
+
+def test_only_the_leaders_own_failed_reply_is_a_verdict(fake_lookup) -> None:
+    from app.scheduler.run_metadata import read_leader_failure
+
+    rc = _leader_verdict_controller(fake_lookup, [
+        {"task_id": "t1", "from_agent": "alice", "summary": "FAILED:t1: worker trouble"},
+        {"task_id": "ts", "from_agent": "leader", "summary": "leader final reply: all good"},
+    ])
+    rc._record_leader_verdict()
+
+    assert read_leader_failure(rc.run) is None
+    assert rc._post_complaint_terminal_status() == RunStatus.completed

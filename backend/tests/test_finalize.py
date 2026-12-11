@@ -530,6 +530,32 @@ async def test_unattended_marker_run_skips_review_and_complaint_like_scheduled()
 
 
 @pytest.mark.asyncio
+async def test_unattended_run_the_leader_judged_failed_ends_failed() -> None:
+    """A delegated / scheduled run whose leader replied ``FAILED — …`` finishes
+    normally but ends ``failed`` — which the delegating origin's poll reads as a
+    failed node (and pauses there)."""
+    from app.scheduler.run_metadata import read_leader_failure, write_leader_failure
+
+    run, flow, spec = _make_run_and_spec(agents_kw=[
+        {"id": "leader", "kind": AgentKind.claude, "repo": "/r",
+         "is_leader": True, "merge_strategy": MergeStrategy.manual,
+         "on_failure": OnFailure.retry, "max_retries": 2},
+    ])
+    run.inputs = {**(run.inputs or {}), "_csflow_unattended": "true"}
+    write_leader_failure(run, reason="fewer than 3 sources")
+    out = await fin.finalize_run(
+        fin.FinalizeInput(run=run, flow=flow, agents=spec.agents,
+                          leader_agent_id="leader", has_failed_tasks=False),
+        storage=get_storage(), cli=_StubCli(), mcp=_StubMcp(diffs={}),
+        worktree_lookup=_StubLookup(items=[]),
+    )
+    assert out.final_status == RunStatus.failed
+    assert run.status == RunStatus.failed
+    assert read_leader_failure(run)["base_status"] == "completed"
+    assert run.finished_at is not None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mode_key", ["csflow.easy_mode", "csflow.dev_mode"])
 async def test_easy_or_dev_manual_skips_review_enters_complaint(mode_key: str) -> None:
     """Easy / developer mode on a MANUAL run (is_scheduled=False): tasks
