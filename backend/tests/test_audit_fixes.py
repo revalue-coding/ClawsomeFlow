@@ -349,7 +349,22 @@ async def test_e2_retry_calls_mcp_task_update_pending(
         clawteam_to_flow={"ct-t1": "t1", "ct-t2": "t2", "ct-ts": "ts"},
     )
 
-    await rc.tick()  # dispatches t1 + timeout-detected retry
+    # No live signal is non-explicit any more (the timeout signal is retired);
+    # inject the old timeout record so the retry path still runs.
+    from app.scheduler import controller as ctrl_mod
+    from app.scheduler.failure import FailureReason, FailureRecord
+
+    real_detect = ctrl_mod.detect_failures
+
+    def detect_with_retryable_failure(**kwargs: Any) -> list[FailureRecord]:
+        return [
+            *real_detect(**kwargs),
+            FailureRecord(task_id="t1", agent_id="alice", reason=FailureReason.timeout),
+        ]
+
+    monkeypatch.setattr(ctrl_mod, "detect_failures", detect_with_retryable_failure)
+
+    await rc.tick()  # dispatches t1 + retry of the injected failure
     # Wait for the fire-and-forget reset to land.
     import asyncio as _aio
     for _ in range(20):
