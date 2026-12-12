@@ -353,10 +353,33 @@ export interface DerivedFlow {
   inputParamRefs?: Record<string, string> | null;
 }
 
+/** One packed branch of a selector: ordinary tasks of `spec.tasks`, one of
+ *  which is the branch's output. */
+export interface SelectorBranch {
+  id: string;
+  name: string;
+  /** What makes this the right branch; the leader judges by it (mode "ai"). */
+  condition: string;
+  taskIds: string[];
+  outputTaskId: string;
+}
+
+/** "选择器": once every task of `dependsOn` completed, exactly ONE branch
+ *  runs; the others are left out. Tasks downstream of the selector depend on
+ *  the output task of EVERY branch (the editor keeps that up). */
+export interface FlowSelector {
+  id: string;
+  name: string;
+  mode: "ai" | "human";
+  dependsOn: string[];
+  branches: SelectorBranch[];
+}
+
 export interface FlowSpec {
   agents: FlowAgent[];
   tasks: FlowTask[];
   variables?: Record<string, string>;
+  selectors?: FlowSelector[];
 }
 
 export interface FlowSummary {
@@ -469,6 +492,21 @@ export interface RunSummary {
   /** Present when the leader judged the whole run failed (summary reply
    *  "FAILED — …"); the run then ends with status "failed". */
   leaderFailure?: RunLeaderFailure | null;
+  /** Selector decisions (branchId set, final) and waits for a person. */
+  selectors?: RunSelectorState[];
+}
+
+export interface RunSelectorState {
+  selectorId: string;
+  /** Set once the selector took a branch (final for the run). */
+  branchId: string;
+  /** ai | user */
+  source: string;
+  reason: string;
+  /** Why a person is needed: human (human-choice selector) | ai_failed. */
+  waiting: string;
+  detail: string;
+  at?: string | null;
 }
 
 export interface RunLeaderFailure {
@@ -1325,6 +1363,13 @@ export const api = {
       "POST",
       `/api/runs/${id}/continue`,
       guidance ? { guidance } : undefined,
+    ),
+  /** A person picks the branch a selector takes (final for the run). */
+  chooseSelectorBranch: (runId: string, selectorId: string, branchId: string) =>
+    request<RunSummary>(
+      "POST",
+      `/api/runs/${runId}/selectors/${encodeURIComponent(selectorId)}/choose`,
+      { branchId },
     ),
   clearRunHistory: () =>
     request<{ runsDeleted: number; eventsDeleted: number }>(

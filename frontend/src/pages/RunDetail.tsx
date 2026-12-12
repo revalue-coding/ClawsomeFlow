@@ -22,6 +22,7 @@ import {
   RunDetail as RunDetailT,
   RunDiffAgent,
   RunPrGroup,
+  RunSummary,
   RunTaskTerminal,
   RunTaskTerminalPane,
   RunTerminalKey,
@@ -42,6 +43,7 @@ import {
 } from "@/lib/dagLayeredLayout";
 import { pickExternalTaskSheet } from "@/lib/externalTaskSheet";
 import { DEFAULT_TARGET_BRANCH, getDevMode } from "@/lib/flowRuntime";
+import { excludedTaskIds } from "@/lib/flowSelectors";
 import { useSessionBackedState } from "@/lib/sessionState";
 import { RunWsEvent, eventViewToWs, openRunStream } from "@/lib/ws";
 
@@ -245,6 +247,8 @@ export function RunDetail() {
   // server-side for that one re-dispatch only, so this box starts empty again
   // after every resume.
   const [failureGuidance, setFailureGuidance] = useState("");
+  // Branch picked on the pause banner per waiting selector (sent before 继续执行).
+  const [selectorPicks, setSelectorPicks] = useState<Record<string, string>>({});
   const [complaintText, setComplaintText] = useState("");
   const [complaintSubmitting, setComplaintSubmitting] = useState(false);
   const [complaintActionCommitted, setComplaintActionCommitted] = useState(false);
@@ -509,11 +513,22 @@ export function RunDetail() {
     // Lock immediately and keep locked ("正在恢复") until the status leaves
     // "paused" (a useEffect clears `continuing` then) — NOT when the POST
     // returns. Both continue + terminate stay disabled meanwhile.
+    // A selector waiting for a person (not for the leader to try again) needs a branch first.
+    const waiting = (run.selectors ?? []).filter((s) => !s.branchId && s.waiting);
+    if (waiting.some((s) => s.waiting === "human" && !selectorPicks[s.selectorId])) {
+      void alert(t("runDetail.selectors.pickFirst"));
+      return;
+    }
     setContinuing(true);
     try {
+      for (const s of waiting) {
+        const branchId = selectorPicks[s.selectorId];
+        if (branchId) await api.chooseSelectorBranch(run.id, s.selectorId, branchId);
+      }
+      setSelectorPicks({});
       const r = await api.continueRun(run.id, failureGuidance.trim() || undefined);
       setFailureGuidance("");
-      setRun({ ...run, status: r.status, pause: r.pause ?? null });
+      setRun({ ...run, status: r.status, pause: r.pause ?? null, selectors: r.selectors ?? run.selectors });
     } catch (e) {
       void alert(e instanceof ApiError ? `${e.code}: ${e.message}` : String(e));
       setContinuing(false);
@@ -1110,6 +1125,15 @@ export function RunDetail() {
                 />
               </div>
             ) : null}
+            {/* 选择器 waiting for a person: pick the branch here, then 继续执行. */}
+            {(run.selectors ?? []).some((s) => !s.branchId && s.waiting) ? (
+              <SelectorPausePicker
+                run={run}
+                picks={selectorPicks}
+                disabled={continuing}
+                onPick={(selectorId, branchId) => setSelectorPicks((p) => ({ ...p, [selectorId]: branchId }))}
+              />
+            ) : null}
             {/* Structured failure card already covers detail; keep raw detail
                 only for non-failure pauses (or failure without structured info). */}
             {run.pause?.detail &&
@@ -1287,6 +1311,13 @@ export function RunDetail() {
           runId={run.id}
           teamName={run.teamName ?? ""}
           events={events}
+        />
+      )}
+
+      {(run.specSnapshot?.selectors ?? []).length > 0 && (
+        <SelectorsCard
+          run={run}
+          onChosen={(r) => setRun({ ...run, selectors: r.selectors ?? run.selectors })}
         />
       )}
 
@@ -1699,10 +1730,11 @@ function BoardProgressChips({
   board: TaskBoardModel;
 }) {
   const { t } = useTranslation();
+  // Tasks of a selector branch not taken never run: they are not part of the progress.
   const total = Array.isArray(run.specSnapshot?.tasks)
-    ? run.specSnapshot.tasks.length
+    ? run.specSnapshot.tasks.length - excludedTaskIds(run.specSnapshot.selectors, run.selectors).size
     : 0;
-  if (total === 0) return null;
+  if (total <= 0) return null;
   const running = board.visibleNodes.filter((n) => n.state === "dispatched").length;
   const done = board.visibleNodes.filter((n) => n.state === "completed").length;
   const waiting = Math.max(0, total - running - done);
@@ -1739,9 +1771,9 @@ function BoardProgressBar({
   board: TaskBoardModel;
 }) {
   const total = Array.isArray(run.specSnapshot?.tasks)
-    ? run.specSnapshot.tasks.length
+    ? run.specSnapshot.tasks.length - excludedTaskIds(run.specSnapshot.selectors, run.selectors).size
     : 0;
-  if (total === 0) return null;
+  if (total <= 0) return null;
   const running = board.visibleNodes.filter((n) => n.state === "dispatched").length;
   const done = board.visibleNodes.filter((n) => n.state === "completed").length;
   const donePct = (done / total) * 100;
@@ -4109,6 +4141,126 @@ function collectDerivedFlows(events: RunWsEvent[]): DerivedFlowEntry[] {
     });
   }
   return out;
+}
+
+/** 选择器 of this run: the branch each one took, or the choice a person must make. */
+function SelectorsCard({ run, onChosen }: { run: RunDetailT; onChosen: (r: RunSummary) => void }) {
+  const { t } = useTranslation();
+  const { confirm, alert } = useDialog();
+  const [busy, setBusy] = useState<string | null>(null);
+  const states = new Map((run.selectors ?? []).map((s) => [s.selectorId, s]));
+  const live = !TERMINAL.has(run.status) && run.status !== "paused";
+  async function choose(selectorId: string, branchId: string, branchName: string, selectorName: string) {
+    if (!(await confirm(t("runDetail.selectors.chooseConfirm", { branch: branchName, name: selectorName })))) return;
+    setBusy(selectorId);
+    try {
+      onChosen(await api.chooseSelectorBranch(run.id, selectorId, branchId));
+    } catch (e) {
+      void alert(e instanceof ApiError ? `${e.code}: ${e.message}` : String(e));
+    } finally {
+      setBusy(null);
+    }
+  }
+  return (
+    <Card>
+      <CardTitle hint={t("runDetail.selectors.cardHint")}>{t("runDetail.selectors.cardTitle")}</CardTitle>
+      <div className="space-y-2">
+        {(run.specSnapshot.selectors ?? []).map((sel) => {
+          const state = states.get(sel.id);
+          const chosen = state?.branchId ? sel.branches.find((b) => b.id === state.branchId) : undefined;
+          return (
+            <div key={sel.id} className="rounded-md border border-ink-200 px-3 py-2 text-sm">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-medium text-ink-900">⑂ {sel.name || sel.id}</span>
+                <span className="pill-default">
+                  {sel.mode === "human" ? t("runDetail.selectors.modeHuman") : t("runDetail.selectors.modeAi")}
+                </span>
+                {chosen ? (
+                  <span className="text-ink-700">
+                    {t("runDetail.selectors.chosen", { branch: chosen.name || chosen.id })}
+                    <span className="ml-1 text-xs text-ink-500">
+                      （{state?.source === "user" ? t("runDetail.selectors.byUser") : t("runDetail.selectors.byLeader")}）
+                    </span>
+                  </span>
+                ) : state?.waiting ? (
+                  <span className="text-amber-700">
+                    {state.waiting === "ai_failed" ? t("runDetail.selectors.leaderFailed") : t("runDetail.selectors.awaitingChoice")}
+                  </span>
+                ) : (
+                  <span className="text-ink-500">{t("runDetail.selectors.pending")}</span>
+                )}
+              </div>
+              {chosen && state?.reason ? <div className="mt-1 text-xs text-ink-500">{state.reason}</div> : null}
+              {!chosen && state?.waiting && live && (
+                <div className="mt-2 flex flex-wrap gap-2">
+                  {sel.branches.map((b) => (
+                    <button
+                      key={b.id}
+                      type="button"
+                      className="btn-outline text-xs"
+                      disabled={busy === sel.id}
+                      title={b.condition || undefined}
+                      onClick={() => void choose(sel.id, b.id, b.name || b.id, sel.name || sel.id)}
+                    >
+                      {t("runDetail.selectors.chooseBranch", { branch: b.name || b.id })}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </Card>
+  );
+}
+
+/** Pause banner: the branch for each selector that waits for a person, sent before 继续执行. */
+function SelectorPausePicker({
+  run,
+  picks,
+  disabled,
+  onPick,
+}: {
+  run: RunDetailT;
+  picks: Record<string, string>;
+  disabled: boolean;
+  onPick: (selectorId: string, branchId: string) => void;
+}) {
+  const { t } = useTranslation();
+  const waiting = (run.selectors ?? []).filter((s) => !s.branchId && s.waiting);
+  return (
+    <div className="mt-3 space-y-3">
+      {waiting.map((state) => {
+        const sel = (run.specSnapshot.selectors ?? []).find((s) => s.id === state.selectorId);
+        if (!sel) return null;
+        return (
+          <div key={sel.id} className="space-y-1.5">
+            <div className="label">{t("runDetail.selectors.pickLabel", { name: sel.name || sel.id })}</div>
+            <p className="text-xs text-ink-500">
+              {state.waiting === "ai_failed" ? t("runDetail.selectors.pickHintLeaderFailed") : t("runDetail.selectors.pickHintHuman")}
+            </p>
+            {state.detail ? <p className="font-mono text-xs text-ink-500 break-all">{state.detail}</p> : null}
+            <div className="flex flex-wrap gap-3">
+              {sel.branches.map((b) => (
+                <label key={b.id} className="inline-flex items-center gap-1.5 text-sm" title={b.condition || undefined}>
+                  <input
+                    type="radio"
+                    name={`selector-${sel.id}`}
+                    checked={picks[sel.id] === b.id}
+                    disabled={disabled}
+                    onChange={() => onPick(sel.id, b.id)}
+                  />
+                  {b.name || b.id}
+                  {b.condition ? <span className="text-xs text-ink-500">（{b.condition}）</span> : null}
+                </label>
+              ))}
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
 }
 
 function DerivedFlowsCard({ events }: { events: RunWsEvent[] }) {

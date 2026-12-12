@@ -52,6 +52,18 @@ from app.flow_modes import (
     task_dev_submit_pr,
     task_self_merges,
 )
+from app.flow_selectors import (
+    SELECTOR_DECIDED_EVENT,
+    SELECTOR_WAITING_EVENT,
+    excluded_agent_ids,
+    excluded_task_ids,
+    parse_selector_reply,
+    run_excluded_task_ids,
+    undecided_task_ids,
+)
+from app.flow_selectors import (
+    build_index as build_selector_index,
+)
 from app.integrations.openclaw_cli import resolve_openclaw_executable
 from app.integrations.openclaw_install import (
     looks_like_pending_scope_approval,
@@ -115,22 +127,27 @@ from app.scheduler.providers import DispatchClock
 from app.scheduler.run_metadata import (
     PAUSE_REASON_FAILURE,
     PAUSE_REASON_INTERNAL_ERROR,
+    PAUSE_REASON_SELECTOR,
     POST_COMPLAINT_STATUS_KEY,
     append_run_pr_record,
     clear_checkpoint_state,
     clear_failure_guidance,
     coalesce_reverted_merge_markers,
+    mark_selector_waiting,
     pause_reason_outranks,
     read_checkpoint_state,
     read_dev_pr_failed_agent_ids,
     read_failure_guidance,
     read_pause_state,
+    read_selector_decisions,
+    read_selector_state,
     run_is_unattended,
     settle_success_status,
     write_checkpoint_state,
     write_dev_pr_failed_agent_ids,
     write_leader_failure,
     write_pause_state,
+    write_selector_decision,
 )
 from app.scheduler.sessions.base import (
     DispatchOutcome,
@@ -344,6 +361,10 @@ _MAX_EMPTY_SNAPSHOT_TICKS = 30
 # ClawTeam before the run stops. Each failure means the next snapshot requeues
 # the task and the same work is handed out again.
 _MAX_STATUS_SYNC_FAILURES = 3
+# Consecutive ticks the tasks of a 选择器 branch not taken may fail to reach
+# ClawTeam ``completed`` before the run stops (whatever waits on the selector
+# cannot be unblocked otherwise).
+_MAX_EXCLUSION_SYNC_FAILURES = 5
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -570,6 +591,26 @@ class RunController:
         # derived flow is started at most once per run.
         self._derived_pending: set[str] = set()
         self._derived_launched: set[tuple[str, str]] = set()
+        # 选择器 (app/flow_selectors.py). Which branch each selector took is
+        # read from ``run.inputs`` (the only durable source — so a resumed or a
+        # complaint-phase controller knows it from construction); the tasks of
+        # every branch not taken are *excluded*: kept at ``completed`` locally,
+        # forced to ``completed`` in ClawTeam (``_exclusion_unsynced`` until that
+        # sticks), never dispatched, and they trigger no completion side effect.
+        self._selector_index = build_selector_index(spec)
+        self._excluded_task_ids: set[str] = run_excluded_task_ids(spec, run)
+        self._exclusion_unsynced: set[str] = set(self._excluded_task_ids)
+        self._exclusion_sync_failures = 0
+        # Selectors whose ``selector_decided`` / ``selector_waiting`` event was
+        # already emitted (seeded from the event stream on first use).
+        self._selector_announced: set[tuple[str, str]] | None = None
+        # Decisions written to ``run.inputs`` whose persist failed: not acted on
+        # until they are durable (retried each tick).
+        self._selector_unpersisted: set[str] = set()
+        for _tid in self._excluded_task_ids:
+            _book = self._tasks.get(_tid)
+            if _book is not None:
+                _book.state = _TaskState.completed
         self._snapshot_missing_warned = False
         self._forced_failed = False
         self._failed_task_ids: set[str] = set()
@@ -820,6 +861,11 @@ class RunController:
         # re-dispatched (``_dispatch_one``), so a restart before that dispatch
         # still delivers it exactly once.
         self._pending_failure_guidance = read_failure_guidance(self.run)
+        # 选择器: the branches taken so far (incl. one a person picked while the
+        # run was paused) decide which tasks are left out — known BEFORE the
+        # reconciliation below, so a left-out task is never "announced" as
+        # completed, re-audited or reset.
+        self._refresh_selector_exclusions()
         # Snapshot the stale FAILED leader-inbox messages present right now so the
         # failure detector ignores them post-resume (they'd otherwise re-fail a
         # reset task — mailbox_peek is non-consuming). This is a LOCAL-WORKER-ONLY
@@ -860,7 +906,7 @@ class RunController:
         completed_ids = {
             s.task_id for s in snaps or []
             if (s.status or "").strip().lower() == "completed"
-        }
+        } | self._excluded_task_ids
         # Which completions were already announced (a ``task_completed`` event
         # exists)? A completion that happened while the run was PAUSED — e.g. an
         # external human task the user finished via the todo card — only emits
@@ -897,6 +943,12 @@ class RunController:
             if book is None:
                 continue
             status = (s.status or "").strip().lower()
+            if s.task_id in self._excluded_task_ids:
+                book.state = _TaskState.completed
+                self._completed_audited.add(s.task_id)
+                if status != "completed":
+                    self._exclusion_unsynced.add(s.task_id)
+                continue
             if status == "completed":
                 self._completed_audited.add(s.task_id)
                 if s.task_id in announced_completed:
@@ -1798,6 +1850,8 @@ class RunController:
             # handling loop so a live external failure resets+pauses like any
             # other explicit failure.
             failures = failures + self._detect_external_failures(snapshots)
+            # A task of a branch not taken never ran: nothing it could report fails the run.
+            failures = [r for r in failures if r.task_id not in self._excluded_task_ids]
             if failures:
                 activity = True
                 # Handle failures ONE AT A TIME. An explicit failure resets its
@@ -1861,6 +1915,12 @@ class RunController:
         if self._dispatch_checkpoint is None:
             opened_eager = await self._maybe_open_eager_checkpoint()
             activity = activity or opened_eager
+
+        # 3.6. 选择器: once a selector's entry is done, take ONE branch (leader
+        #    or person) and exclude the others — always before any branch task
+        #    can be dispatched (``_ready_tasks`` holds them until then).
+        if not self._stop_requested():
+            activity = await self._resolve_selectors() or activity
 
         # 4. Dispatch the (potentially updated) ready set.
         # If a stop was requested this tick (e.g. a node just reported FAILED and
@@ -2010,6 +2070,9 @@ class RunController:
     def _task_requires_manual_checkpoint(self, task: FlowTask) -> bool:
         if task.is_leader_summary:
             return False
+        # A task of a branch not taken never ran: there is nothing to review.
+        if task.id in self._excluded_task_ids:
+            return False
         if not bool(getattr(task, "requires_human_checkpoint", False)):
             return False
         # Unattended runs (timed schedule OR MCP / --unattended) have no human in
@@ -2137,6 +2200,7 @@ class RunController:
             dependents = [
                 b for b in self._tasks.values()
                 if up_task.id in (b.task.depends_on or [])
+                and b.task.id not in self._excluded_task_ids
             ]
             if not dependents:
                 sum_book = self._leader_summary_book()
@@ -2401,8 +2465,14 @@ class RunController:
             for b in self._tasks.values()
             if b.state == _TaskState.in_progress
         }
+        # 选择器 gate: no branch task runs before its selector took a branch,
+        # and a branch not taken never runs (ClawTeam unblocks a branch's first
+        # tasks as soon as the selector's entry completes, so this is local).
+        held = self._selector_held_task_ids()
         for book in self._tasks.values():
             if book.state != _TaskState.pending:
+                continue
+            if book.task.id in held:
                 continue
             # Leader-summary gate: the summary must be the LAST thing dispatched.
             # It waits until every non-summary task is completed, even tasks it
@@ -3199,6 +3269,14 @@ class RunController:
             book = self._tasks.get(s.task_id)
             if book is None:
                 continue
+            # A task of a branch not taken stays completed and has no side
+            # effect (no session release, no audit / PR / derived flow, no
+            # ``task_completed``); ClawTeam is pushed there until it agrees.
+            if s.task_id in self._excluded_task_ids:
+                book.state = _TaskState.completed
+                if (s.status or "").strip().lower() != "completed":
+                    self._exclusion_unsynced.add(s.task_id)
+                continue
             old = book.state
             new = old
             status = (s.status or "").strip().lower()
@@ -3347,6 +3425,268 @@ class RunController:
                 agent_id=agent.id, task_id=task.id, error=str(exc),
             )
 
+    # ── 选择器 (selectors, app/flow_selectors.py) ──────────────────────
+
+    def _selector_held_task_ids(self) -> set[str]:
+        """Tasks ``_ready_tasks`` must not dispatch: the branches of every
+        selector that has not taken a branch yet, and every branch not taken."""
+        if self._selector_index.empty:
+            return set()
+        # One snapshot of the decisions for both halves: a choice recorded by
+        # the API mid-tick must never release a branch before its siblings are
+        # held as left out.
+        decisions = self._effective_selector_decisions()
+        return (
+            undecided_task_ids(self._selector_index, decisions)
+            | excluded_task_ids(self._selector_index, decisions)
+            | self._excluded_task_ids
+        )
+
+    def _refresh_selector_exclusions(self) -> set[str]:
+        """Derive the left-out tasks from the decisions recorded on the run
+        (``run.inputs`` — written here or by the choose API). Only ever grows: a
+        decision is final. Returns the tasks newly left out."""
+        if self._selector_index.empty:
+            return set()
+        now = excluded_task_ids(self._selector_index, self._effective_selector_decisions())
+        added = now - self._excluded_task_ids
+        for tid in added:
+            book = self._tasks.get(tid)
+            if book is not None:
+                book.state = _TaskState.completed
+                book.dispatched_at = None
+            self._completed_audited.add(tid)
+            self._derived_pending.discard(tid)
+        self._excluded_task_ids |= added
+        self._exclusion_unsynced |= added
+        return added
+
+    def _effective_selector_decisions(self) -> dict[str, str]:
+        """Recorded decisions that are durable (a decision acts only once it is on disk)."""
+        decisions = read_selector_decisions(self.run)
+        for sid in self._selector_unpersisted:
+            decisions.pop(sid, None)
+        return decisions
+
+    def _selector_entry_done(self, sel: Any) -> bool:
+        """The selector's entry is complete (and any human checkpoint on it passed)."""
+        for dep in sel.depends_on:
+            book = self._tasks.get(dep)
+            if book is None or book.state != _TaskState.completed:
+                return False
+            if self._task_requires_manual_checkpoint(book.task) and dep not in self._checkpoint_passed_tasks:
+                return False
+        return True
+
+    def _seed_selector_announced(self) -> set[tuple[str, str]]:
+        if self._selector_announced is None:
+            seen: set[tuple[str, str]] = set()
+            try:
+                for ev in self.storage.event_list(run_id=self.run.id, limit=100000):
+                    if ev.type in (SELECTOR_DECIDED_EVENT, SELECTOR_WAITING_EVENT):
+                        payload = ev.payload or {}
+                        sid = str(payload.get("selectorId") or "")
+                        key = sid if ev.type == SELECTOR_DECIDED_EVENT else f"{sid}:{payload.get('why') or ''}"
+                        if sid:
+                            seen.add((ev.type, key))
+            except Exception:  # pragma: no cover - defensive
+                pass
+            self._selector_announced = seen
+        return self._selector_announced
+
+    def _announce_selector(self, event_type: str, key: str, payload: dict[str, Any]) -> None:
+        seen = self._seed_selector_announced()
+        if (event_type, key) in seen:
+            return
+        seen.add((event_type, key))
+        self._emit_event(event_type, payload=payload)
+
+    def _persist_run_inputs(self) -> bool:
+        try:
+            self.storage.run_update(self.run)
+            return True
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning("selector_state_persist_failed", run_id=self.run.id, error=str(exc))
+            return False
+
+    async def _resolve_selectors(self) -> bool:
+        """Take a branch for every selector whose entry is done; leave the others out.
+
+        Order is the invariant: the decision is written to ``run.inputs`` (and
+        persisted) BEFORE its effects, and a branch task is dispatchable only
+        once that happened (``_ready_tasks``). A human-choice selector waits
+        for the person (``POST …/selectors/{sid}/choose``); a run nobody
+        attends, or a leader that cannot decide, PAUSES (reason ``selector``)
+        so a person picks the branch — a run never guesses one.
+        """
+        if self._selector_index.empty:
+            return False
+        if self._selector_unpersisted and self._persist_run_inputs():
+            self._selector_unpersisted.clear()
+        activity = bool(self._refresh_selector_exclusions())
+        decisions = self._effective_selector_decisions()
+        state = read_selector_state(self.run)
+        for sid, sel in self._selector_index.selectors.items():
+            if sid in self._selector_unpersisted:
+                continue
+            if sid in decisions:
+                branch = next((b for b in sel.branches if b.id == decisions[sid]), None)
+                entry = state["decided"].get(sid, {})
+                self._announce_selector(SELECTOR_DECIDED_EVENT, sid, {
+                    "selectorId": sid,
+                    "selectorName": sel.name,
+                    "branchId": decisions[sid],
+                    "branchName": branch.name if branch else "",
+                    "source": entry.get("source", ""),
+                    "reason": entry.get("reason", ""),
+                    "excludedTaskIds": sorted(t for b in sel.branches if b.id != decisions[sid] for t in b.task_ids),
+                })
+                continue
+            if not self._selector_entry_done(sel):
+                continue
+            if sel.mode.value == "human":
+                if mark_selector_waiting(self.run, selector_id=sid, why="human", at=iso_utc(datetime.now(timezone.utc))):
+                    self._persist_run_inputs()
+                    activity = True
+                self._announce_selector(SELECTOR_WAITING_EVENT, f"{sid}:human", {
+                    "selectorId": sid, "selectorName": sel.name, "why": "human",
+                })
+                if run_is_unattended(self.run):
+                    # Nobody attends this run: a person picks the branch after 继续执行.
+                    self.pause(
+                        reason=PAUSE_REASON_SELECTOR,
+                        detail=f"selector {sel.name or sid!r} waits for a person to choose a branch",
+                    )
+                    return True
+                continue
+            branch_id, reason, error = await self._headless_leader_pick_branch(sel)
+            if self._stop_requested():
+                return activity
+            now = iso_utc(datetime.now(timezone.utc))
+            if branch_id is None:
+                mark_selector_waiting(self.run, selector_id=sid, why="ai_failed", detail=error, at=now)
+                self._persist_run_inputs()
+                self._announce_selector(SELECTOR_WAITING_EVENT, f"{sid}:ai_failed", {
+                    "selectorId": sid, "selectorName": sel.name, "why": "ai_failed", "detail": error,
+                })
+                self.pause(
+                    reason=PAUSE_REASON_SELECTOR,
+                    detail=f"the leader could not choose a branch for selector {sel.name or sid!r}: {error}",
+                )
+                return True
+            if not write_selector_decision(self.run, selector_id=sid, branch_id=branch_id, source="ai", reason=reason, at=now):
+                # A person chose while the leader was judging: theirs stands (announced next tick).
+                continue
+            if not self._persist_run_inputs():
+                # Not durable yet: do not act on it (each tick retries the write).
+                self._selector_unpersisted.add(sid)
+                continue
+            activity = True
+            self._refresh_selector_exclusions()
+            branch = next((b for b in sel.branches if b.id == branch_id), None)
+            self._announce_selector(SELECTOR_DECIDED_EVENT, sid, {
+                "selectorId": sid,
+                "selectorName": sel.name,
+                "branchId": branch_id,
+                "branchName": branch.name if branch else "",
+                "source": "ai",
+                "reason": reason,
+                "excludedTaskIds": sorted(t for b in sel.branches if b.id != branch_id for t in b.task_ids),
+            })
+        return await self._sync_exclusions() or activity
+
+    async def _sync_exclusions(self) -> bool:
+        """Push every left-out task to ClawTeam ``completed`` (so whatever waits
+        on the selector unblocks). Retried each tick; bounded."""
+        if not self._exclusion_unsynced:
+            self._exclusion_sync_failures = 0
+            return False
+        failed: list[str] = []
+        for tid in sorted(self._exclusion_unsynced):
+            ok = await self._update_clawteam_task_status(
+                tid, status="completed", caller="csflow-scheduler", force=True,
+            )
+            if ok:
+                self._exclusion_unsynced.discard(tid)
+            else:
+                failed.append(tid)
+        if not failed:
+            self._exclusion_sync_failures = 0
+            return True
+        self._exclusion_sync_failures += 1
+        self._emit_event(
+            "task_status_sync_failed",
+            payload={"target_status": "completed", "context": "selector_exclusion", "taskIds": failed},
+        )
+        if self._exclusion_sync_failures >= _MAX_EXCLUSION_SYNC_FAILURES:
+            raise SchedulerBlockedError(
+                "could not mark the tasks of a selector branch not taken as completed in ClawTeam "
+                f"({', '.join(failed)}) for {self._exclusion_sync_failures} ticks in a row; "
+                "whatever waits on the selector cannot start"
+            )
+        return True
+
+    async def _headless_leader_pick_branch(self, sel: Any) -> tuple[str | None, str, str]:
+        """Ask the leader (fresh headless turn) which branch the selector takes.
+
+        Returns ``(branch_id, reason, "")`` or ``(None, "", error)``. Two
+        attempts; anything but exactly one valid branch id is a failure — the
+        run never guesses a branch.
+        """
+        leader = self._agents.get(self._leader_id)
+        if leader is None:
+            return None, "", "no leader"
+        inbox = await self._fetch_leader_inbox_structured()
+        upstream: list[str] = []
+        for dep in sel.depends_on:
+            book = self._tasks.get(dep)
+            if book is None or dep in self._excluded_task_ids:
+                continue
+            owner = book.task.owner_agent_id
+            summary = (self._checkpoint_approved_summaries.get(dep) or "").strip()
+            if not summary:
+                summary = (self._collect_upstream_task_report(inbox, owner_agent_id=owner, task_id=dep) or "").strip()
+            upstream.append(f"### {book.task.subject or dep}\n{summary or '(no summary reported)'}")
+        branches = "\n".join(
+            f"- `{b.id}` — {b.name or b.id}: {b.condition.strip() or '(no condition)'}" for b in sel.branches
+        )
+        ids = ", ".join(f"`{b.id}`" for b in sel.branches)
+        prompt = (
+            "## ClawsomeFlow Selector Decision (fresh turn — no prior history)\n"
+            f"Flow goal: {(self.flow_description or '').strip() or '(not stated)'}\n"
+            f"The selector **{sel.name or sel.id}** continues the Flow with exactly ONE of the branches "
+            "below. Judge which branch's condition the upstream results meet. Do not do any of the work "
+            "yourself, do not edit files, do not run commands.\n\n"
+            "## Upstream results\n"
+            f"{chr(10).join(upstream) if upstream else '(the selector has no upstream task)'}\n\n"
+            f"## Branches\n{branches}\n\n"
+            "## Reply format (STRICT)\n"
+            f"Line 1: `csflow-selector: {sel.id} ` followed by ONE branch id from {ids}.\n"
+            "Line 2: `reason: ` followed by one short sentence.\n"
+            "Nothing else."
+        )
+        error = ""
+        for attempt in (1, 2):
+            if self._cancel_evt.is_set() or self._pause_evt.is_set():
+                return None, "", "stopped"
+            try:
+                output = await self._headless_capture_leader(
+                    leader, prompt,
+                    purpose="selector_decision",
+                    session_suffix=f"-selector-{sel.id}-{attempt}",
+                )
+            except Exception as exc:
+                error = str(exc) or exc.__class__.__name__
+                logger.warning("selector_headless_capture_failed", run_id=self.run.id, selector_id=sel.id, error=error)
+                continue
+            branch_id, reason = parse_selector_reply(output, sel.id, [b.id for b in sel.branches])
+            if branch_id is not None:
+                logger.info("selector_decided_by_leader", run_id=self.run.id, selector_id=sel.id, branch_id=branch_id)
+                return branch_id, reason, ""
+            error = "the reply did not name exactly one of the branches"
+            prompt += "\n\nYour previous reply was not in the required format. Reply with the two lines only."
+        return None, "", error
+
     # ── Derived flows ("派生流程") ─────────────────────────────────────
 
     def _seed_derived_launched(self) -> None:
@@ -3369,8 +3709,8 @@ class RunController:
         for task_id in sorted(self._derived_pending):
             book = self._tasks.get(task_id)
             # A failure in the same tick reset the task: it starts its derived
-            # flows when it completes again.
-            if book is None or book.state != _TaskState.completed:
+            # flows when it completes again. A task of a branch not taken never ran.
+            if book is None or book.state != _TaskState.completed or task_id in self._excluded_task_ids:
                 continue
             todo = [
                 flow for flow in book.task.derived_flows
@@ -3793,7 +4133,7 @@ class RunController:
             if (snap.status or "").strip().lower() == "completed":
                 continue
             book = self._tasks.get(snap.task_id)
-            if book is None:
+            if book is None or snap.task_id in self._excluded_task_ids:
                 continue
             agent = self._agents.get(book.task.owner_agent_id)
             if (
@@ -4074,9 +4414,12 @@ class RunController:
             return
         ordered_owner_ids: list[str] = []
         seen: set[str] = set()
+        # An agent that works only inside 选择器 branches may never run (its
+        # branch may not be taken): it starts when it is first dispatched.
+        branch_only = excluded_agent_ids(self.spec, set(self._selector_index.branch_of))
         for task in self.spec.tasks:
             owner_id = task.owner_agent_id
-            if owner_id == first_owner or owner_id in seen:
+            if owner_id == first_owner or owner_id in seen or owner_id in branch_only:
                 continue
             seen.add(owner_id)
             ordered_owner_ids.append(owner_id)
@@ -4483,7 +4826,7 @@ class RunController:
         field_set = set(fields)
         for dep_id in task.depends_on:
             dep_book = self._tasks.get(dep_id)
-            if dep_book is None:
+            if dep_book is None or dep_id in self._excluded_task_ids:
                 continue
             dep_owner = self._agents.get(dep_book.task.owner_agent_id)
             dep_owner_id = dep_owner.id if dep_owner else dep_book.task.owner_agent_id
@@ -4678,7 +5021,13 @@ class RunController:
         return filled
 
     async def _headless_capture_leader(
-        self, leader: FlowAgent, prompt: str,
+        self,
+        leader: FlowAgent,
+        prompt: str,
+        *,
+        purpose: str = "remote_param_fill",
+        session_suffix: str = "-paramfill",
+        timeout_sec: float = 0.0,
     ) -> str:
         """Run the leader once headless (fresh turn) and return stdout+stderr.
 
@@ -4695,13 +5044,14 @@ class RunController:
             capture_cursor_stream_json_result,
         )
 
+        timeout = timeout_sec if timeout_sec > 0 else _PARAM_FILL_HEADLESS_TIMEOUT_SEC
         if leader.kind == AgentKind.openclaw:
             executable = self._resolve_openclaw_executable()
             if not executable:
                 raise RuntimeError("openclaw CLI not available")
             cwd, _ = await self._openclaw_dispatch_cwd(leader)
             session_id = (
-                openclaw_session_id_for_run(self.team_name, leader.id) + "-paramfill"
+                openclaw_session_id_for_run(self.team_name, leader.id) + session_suffix
             )
             argv = [
                 executable, "agent", "--local", "--agent", leader.id,
@@ -4747,15 +5097,15 @@ class RunController:
             if leader.kind == AgentKind.cursor:
                 return await capture_cursor_stream_json_result(
                     proc,
-                    timeout_sec=_PARAM_FILL_HEADLESS_TIMEOUT_SEC,
+                    timeout_sec=timeout,
                     log_context={
                         "run_id": self.run.id,
                         "leader": leader.id,
-                        "purpose": "remote_param_fill",
+                        "purpose": purpose,
                     },
                 )
             stdout_b, stderr_b = await asyncio.wait_for(
-                proc.communicate(), timeout=_PARAM_FILL_HEADLESS_TIMEOUT_SEC,
+                proc.communicate(), timeout=timeout,
             )
         except asyncio.TimeoutError as exc:
             subprocess_registry.kill_group(proc)
@@ -4763,7 +5113,7 @@ class RunController:
                 await proc.communicate()
             except Exception:
                 pass
-            raise RuntimeError("headless param-fill timeout") from exc
+            raise RuntimeError(f"headless {purpose} timeout") from exc
         except asyncio.CancelledError:
             # A pause/terminate cancels the running tick → this await raises here;
             # kill the process group so no headless agent is orphaned. (Generic
@@ -5402,6 +5752,9 @@ class RunController:
         ``AgentKind.external`` (external execution nodes have no local session
         or worktree; a complaint can never be "fixed" by re-dispatching them).
         """
+        # An agent that only had tasks in 选择器 branches not taken never ran:
+        # nothing of it to fix (and dispatching it would start a fresh session).
+        idle = excluded_agent_ids(self.spec, self._excluded_task_ids)
         return [
             a for a in self.spec.agents
             if (
@@ -5409,6 +5762,7 @@ class RunController:
                 and not a.is_temporary
                 and a.kind in (AgentKind.openclaw, AgentKind.hermes)
                 and a.id != self._leader_id
+                and a.id not in idle
             )
         ]
 
@@ -5420,7 +5774,8 @@ class RunController:
         # runs defer OpenClaw merges to the complaint/satisfaction stage.
         if self._flow_mode() in ("easy", "dev"):
             return []
-        return [agent for agent in self.spec.agents if agent.kind == AgentKind.openclaw]
+        idle = excluded_agent_ids(self.spec, self._excluded_task_ids)
+        return [agent for agent in self.spec.agents if agent.kind == AgentKind.openclaw and agent.id not in idle]
 
     async def _dispatch_merge_requirements(
         self,
@@ -5682,7 +6037,8 @@ class RunController:
                     continue
                 seen_dep_ids.add(dep_id)
                 dep_book = self._tasks.get(dep_id)
-                if dep_book is None:
+                # A branch not taken has no output (the taken one's is the selector's).
+                if dep_book is None or dep_id in self._excluded_task_ids:
                     continue
                 dep_task = dep_book.task
                 dep_owner = self._agents.get(dep_task.owner_agent_id)
@@ -5729,7 +6085,8 @@ class RunController:
             inbox = await self._fetch_leader_inbox_structured()
             for dep_id in task.depends_on:
                 dep_book = self._tasks.get(dep_id)
-                if dep_book is None:
+                # A branch not taken has no output (the taken one's is the selector's).
+                if dep_book is None or dep_id in self._excluded_task_ids:
                     continue
                 dep_task = dep_book.task
                 dep_owner = self._agents.get(dep_task.owner_agent_id)
@@ -6161,7 +6518,11 @@ class RunController:
                 "owner_agent_id": task.owner_agent_id,
                 "owner_session_id": self._session_identifier(owner, owner_sess),
                 "depends_on": list(task.depends_on),
-                "state": (book.state.value if book is not None else "unknown"),
+                # A task of a 选择器 branch not taken never ran ("excluded", not "completed").
+                "state": (
+                    "excluded" if task.id in self._excluded_task_ids
+                    else book.state.value if book is not None else "unknown"
+                ),
                 "input_message": (book.last_dispatch_message if book is not None else None),
                 "output_messages": list(self._task_outputs.get(task.id, [])),
             })
@@ -6282,8 +6643,11 @@ class RunController:
             )
         if not pausing and not self._cancel_evt.is_set():
             self._record_leader_verdict()
+        # Agents whose every task sat in a 选择器 branch not taken never ran
+        # (no worktree, nothing to merge or review).
+        idle = excluded_agent_ids(self.spec, self._excluded_task_ids)
         ipt = FinalizeInput(
-            run=self.run, flow=self.flow, agents=list(self._agents.values()),
+            run=self.run, flow=self.flow, agents=[a for a in self._agents.values() if a.id not in idle],
             leader_agent_id=self._leader_id,
             has_failed_tasks=(
                 self._forced_failed
@@ -6363,9 +6727,12 @@ class RunController:
         return False
 
     def _build_outcome(self) -> RunOutcome:
-        completed = [tid for tid, b in self._tasks.items() if b.state == _TaskState.completed]
+        completed = [
+            tid for tid, b in self._tasks.items()
+            if b.state == _TaskState.completed and tid not in self._excluded_task_ids
+        ]
         failed = sorted(self._failed_task_ids)
-        skipped = sorted(self._skipped_task_ids)
+        skipped = sorted(self._skipped_task_ids | self._excluded_task_ids)
         non_completed = [tid for tid, b in self._tasks.items() if b.state != _TaskState.completed]
         if self._cancel_evt.is_set():
             return RunOutcome(

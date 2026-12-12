@@ -19,7 +19,7 @@
  *  - Task timeouts default to 14400s (4h); users no longer set this.
  */
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import {
@@ -32,6 +32,7 @@ import {
   FlowAgent,
   FlowDetail,
   FlowSaveWarning,
+  FlowSelector,
   FlowSpec,
   FlowSummary,
   FlowTask,
@@ -67,6 +68,21 @@ import {
   useSessionBackedState,
 } from "@/lib/sessionState";
 import { useNavigationGuard } from "@/lib/useNavigationGuard";
+import { SelectorEditModal, SelectorList, SelectorsContext } from "@/components/SelectorEditor";
+import {
+  branchOf,
+  collapseSelectorDeps,
+  dependencyOptions,
+  expandSelectorDeps,
+  isSelectorDep,
+  newSelectorId,
+  pruneSelectors,
+  renameSelectorTask,
+  selectorDepId,
+  selectorIssues,
+  selectorOutputs,
+  type SelectorIssueMessages,
+} from "@/lib/flowSelectors";
 
 // NOTE: nanobot is intentionally NOT listed — it is supported at the runtime
 // layer but temporarily not exposed to users (no UI option). Re-add it here (and
@@ -1302,6 +1318,9 @@ export function FlowEditor() {
   const [runInputFieldError, setRunInputFieldError] = useState<string | null>(null);
   const [version, setVersion] = useSessionBackedState<number | null>(draftKey("version"), null);
   const [tasks, setTasks] = useSessionBackedState<TaskRow[]>(draftKey("tasks"), []);
+  // 选择器: packed branches of tasks of which exactly one runs (lib/flowSelectors).
+  const [selectors, setSelectors] = useSessionBackedState<FlowSelector[]>(draftKey("selectors"), []);
+  const [editingSelector, setEditingSelector] = useState<FlowSelector | null>(null);
   // Seed-from-server guard: true once the existing flow has been loaded into
   // the draft, so remounts (tab switches) never re-fetch over unsaved edits.
   const [hydrated, setHydrated] = useSessionBackedState<boolean>(
@@ -1458,6 +1477,7 @@ export function FlowEditor() {
         setVersion(flow.version);
         const rows = specToRows(flow.spec);
         setTasks(rows);
+        setSelectors(flow.spec?.selectors ?? []);
         const summary = rows.find((r) => r.isLeaderSummary);
         if (summary) {
           setLeaderId(summary.ownerId);
@@ -1747,24 +1767,44 @@ export function FlowEditor() {
     () => new Set(customOptions.map((a) => a.id)),
     [customOptions],
   );
-  const issues = useMemo(
-    () =>
-      validate(
-        tasks,
-        validationMessages,
-        openclawIds,
-        hermesIds,
-        customIds,
-        runInputFields,
-      ),
-    [tasks, validationMessages, openclawIds, hermesIds, customIds, runInputFields],
+  const selectorMessages = useMemo<SelectorIssueMessages>(
+    () => ({
+      nameRequired: () => t("flowEditor.selectors.issues.nameRequired"),
+      twoBranches: (name) => t("flowEditor.selectors.issues.twoBranches", { name }),
+      branchEmpty: (name, branch) => t("flowEditor.selectors.issues.branchEmpty", { name, branch }),
+      outputMissing: (name, branch) => t("flowEditor.selectors.issues.outputMissing", { name, branch }),
+      conditionRequired: (name, branch) => t("flowEditor.selectors.issues.conditionRequired", { name, branch }),
+      taskInTwoBranches: (subject) => t("flowEditor.selectors.issues.taskInTwoBranches", { subject }),
+      summaryInBranch: (name) => t("flowEditor.selectors.issues.summaryInBranch", { name }),
+      crossBranchDependency: (subject) => t("flowEditor.selectors.issues.crossBranchDependency", { subject }),
+      partialDependency: (subject, name) => t("flowEditor.selectors.issues.partialDependency", { subject, name }),
+      entryInsideItself: (name) => t("flowEditor.selectors.issues.entryInsideItself", { name }),
+    }),
+    [t],
   );
+  const issues = useMemo(() => {
+    const base = validate(
+      tasks,
+      validationMessages,
+      openclawIds,
+      hermesIds,
+      customIds,
+      runInputFields,
+    );
+    const rowKeyOf = new Map(tasks.map((r) => [r.id.trim(), r.rowKey]));
+    const fromSelectors = selectorIssues(
+      tasks.map((r) => ({ id: r.id.trim(), subject: r.subject, dependsOn: r.dependsOn, isLeaderSummary: r.isLeaderSummary })),
+      selectors,
+      selectorMessages,
+    ).map((i) => ({ rowKey: i.taskId ? rowKeyOf.get(i.taskId) : undefined, message: i.message }));
+    return [...base, ...fromSelectors];
+  }, [tasks, selectors, validationMessages, selectorMessages, openclawIds, hermesIds, customIds, runInputFields]);
   // Auto-dismiss the save-blockers rail as soon as the user starts
   // fixing things — otherwise a stale list lingers until the next
   // Save click and feels broken.
   useEffect(() => {
     setSaveBlockers(null);
-  }, [name, description, leaderId, leaderKind, leaderIsTemporary, leaderRepo, leaderTargetBranch, tasks]);
+  }, [name, description, leaderId, leaderKind, leaderIsTemporary, leaderRepo, leaderTargetBranch, tasks, selectors]);
   const globalIssues = useMemo(
     () => Array.from(new Set(issues.filter((i) => !i.rowKey).map((i) => i.message))),
     [issues],
@@ -1977,6 +2017,11 @@ export function FlowEditor() {
 
   /** Apply an entire row replacement from edit-mode modal save. */
   function applyEditedRow(rowKey: string, replacement: TaskRow) {
+    const before = tasks.find((r) => r.rowKey === rowKey)?.id.trim() || "";
+    const after = replacement.id.trim();
+    if (before && after && before !== after) {
+      setSelectors((list) => list.map((s) => renameSelectorTask(s, before, after)));
+    }
     setTasks((rows) => {
       const prev = rows.find((r) => r.rowKey === rowKey);
       const prevId = prev?.id.trim() || "";
@@ -2016,6 +2061,10 @@ export function FlowEditor() {
   }
 
   function removeRow(rowKey: string) {
+    const gone = tasks.find((r) => r.rowKey === rowKey);
+    if (gone && !gone.isLeaderSummary && gone.id.trim()) {
+      setSelectors((list) => list.map((s) => renameSelectorTask(s, gone.id.trim(), null)));
+    }
     setTasks((rows) => {
       const target = rows.find((r) => r.rowKey === rowKey);
       if (!target || target.isLeaderSummary) return rows;
@@ -2050,23 +2099,53 @@ export function FlowEditor() {
   // ── submit --------------------------------------------------------
 
   function buildSavePayload(): FlowSavePayload {
+    const spec = setDevMode(
+      setEasyMode(
+        rowsToSpec(
+          enforceOpenclawAutoMergeAll(tasks),
+          runInputFields,
+          baseVariables,
+          customOptions,
+        ),
+        easyMode,
+      ),
+      devMode,
+    );
     return {
       name,
       description,
       cleanupTeamOnFinish: true,
-      spec: setDevMode(
-        setEasyMode(
-          rowsToSpec(
-            enforceOpenclawAutoMergeAll(tasks),
-            runInputFields,
-            baseVariables,
-            customOptions,
-          ),
-          easyMode,
-        ),
-        devMode,
-      ),
+      // Omitted when there is none, so a Flow without selectors saves exactly as before.
+      spec: selectors.length ? { ...spec, selectors } : spec,
     };
+  }
+
+  /** Save a selector from its modal; whatever depended on the old outputs follows the new ones. */
+  function saveSelector(next: FlowSelector) {
+    const prev = selectors.find((s) => s.id === next.id);
+    const prevOutputs = prev ? selectorOutputs(prev) : [];
+    const nextOutputs = selectorOutputs(next);
+    const ownTasks = new Set(next.branches.flatMap((b) => b.taskIds));
+    const entry = next.dependsOn;
+    setTasks((rows) =>
+      rows.map((r) => {
+        const tid = r.id.trim();
+        // A task newly put in a branch with nothing to wait for starts from the selector's entry.
+        if (ownTasks.has(tid)) {
+          return r.dependsOn.length === 0 && entry.length ? { ...r, dependsOn: [...entry] } : r;
+        }
+        if (prevOutputs.length < 2 || !prevOutputs.every((o) => r.dependsOn.includes(o))) return r;
+        const kept = r.dependsOn.filter((d) => !prevOutputs.includes(d));
+        return { ...r, dependsOn: [...kept, ...nextOutputs.filter((o) => !kept.includes(o))] };
+      }),
+    );
+    setSelectors((list) => (prev ? list.map((s) => (s.id === next.id ? next : s)) : [...list, next]));
+    setEditingSelector(null);
+  }
+
+  function removeSelector(selectorId: string) {
+    setSelectors((list) => list.filter((s) => s.id !== selectorId));
+    setEditingSelector(null);
   }
 
   function warningText(warning: FlowSaveWarning): string {
@@ -2448,6 +2527,7 @@ export function FlowEditor() {
   // ── render --------------------------------------------------------
 
   return (
+    <SelectorsContext.Provider value={selectors}>
     <div className="space-y-5">
       <div className="flex items-center justify-between gap-4">
         <div className="min-w-0">
@@ -2918,6 +2998,25 @@ export function FlowEditor() {
                 {t("flowEditor.mergeFlows")}
               </button>
               <button
+                className="btn-outline"
+                onClick={() =>
+                  setEditingSelector({
+                    id: newSelectorId([...selectors.map((s) => s.id), ...tasks.map((r) => r.id.trim())]),
+                    name: "",
+                    mode: "ai",
+                    dependsOn: [],
+                    branches: [
+                      { id: "branch-1", name: "", condition: "", taskIds: [], outputTaskId: "" },
+                      { id: "branch-2", name: "", condition: "", taskIds: [], outputTaskId: "" },
+                    ],
+                  })
+                }
+                disabled={!leaderId.trim() || tasks.filter((r) => !r.isLeaderSummary).length < 2}
+                title={t("flowEditor.selectors.addHint")}
+              >
+                {t("flowEditor.selectors.add")}
+              </button>
+              <button
                 className="btn-primary"
                 onClick={openNewTask}
                 disabled={!leaderId.trim()}
@@ -3048,7 +3147,31 @@ export function FlowEditor() {
             <DependencyGraph tasks={tasks} />
           </div>
         )}
+        {selectors.length > 0 && (
+          <SelectorList
+            selectors={selectors}
+            tasks={tasks}
+            onEdit={(sel) => setEditingSelector(sel)}
+          />
+        )}
       </Card>
+      {editingSelector && (
+        <SelectorEditModal
+          initial={editingSelector}
+          isNew={!selectors.some((s) => s.id === editingSelector.id)}
+          selectors={selectors}
+          tasks={tasks}
+          onCancel={() => setEditingSelector(null)}
+          onSave={saveSelector}
+          onRemove={async () => {
+            const ok = await confirm(
+              t("flowEditor.selectors.removeConfirm", { name: editingSelector.name || editingSelector.id }),
+              { danger: true, okText: t("flowEditor.delete") },
+            );
+            if (ok) removeSelector(editingSelector.id);
+          }}
+        />
+      )}
 
       {!isNew && id && (
         <div className="border-t border-ink-100 pt-4">
@@ -3193,10 +3316,14 @@ export function FlowEditor() {
             }
           }
           setTasks(rows);
+          // Selectors are kept (the AI never writes them); references to tasks
+          // it removed are dropped, and the save check asks for any fix needed.
+          setSelectors((list) => pruneSelectors(list, new Set(rows.map((r) => r.id.trim()))));
           setDecomposeOpen(false);
         }}
       />
     </div>
+    </SelectorsContext.Provider>
   );
 }
 
@@ -3241,10 +3368,17 @@ function TaskListRow({
   const hasIssue = !!issue || violatesLeader || summaryMissingDeps;
   // Auto-generated task ids look like `task-abc12345` and mean nothing to
   // the user — render the dependent task's subject instead.
+  const selectors = useContext(SelectorsContext);
+  const home = branchOf(selectors).get(row.id.trim());
   const subjectForId = (id: string) => {
+    if (isSelectorDep(id)) {
+      const sel = selectors.find((s) => selectorDepId(s.id) === id);
+      return `⑂ ${sel?.name || sel?.id || id}`;
+    }
     const dep = allTasks.find((r) => r.id === id);
     return dep?.subject.trim() || dep?.id || id;
   };
+  const shownDeps = collapseSelectorDeps(row.dependsOn, selectors, home?.[0].id);
   return (
     <div
       className={cn(
@@ -3267,6 +3401,12 @@ function TaskListRow({
               {isSummary && (
                 <span className="pill-brand shrink-0 whitespace-nowrap">
                   ⭐ {t("flowEditor.summaryTaskBadge")}
+                </span>
+              )}
+              {home && (
+                <span className="pill-default shrink-0 whitespace-nowrap" title={t("flowEditor.selectors.rowBadgeHint")}>
+                  ⑂ {home[0].name || home[0].id} · {home[1].name || home[1].id}
+                  {home[1].outputTaskId === row.id.trim() ? ` · ${t("flowEditor.selectors.outputShort")}` : ""}
                 </span>
               )}
               {!isSummary && row.requiresHumanCheckpoint && (
@@ -3385,12 +3525,12 @@ function TaskListRow({
               <span className="mx-2">·</span>
               <span>
                 {t("flowEditor.rowDependsOn")}:{" "}
-                {row.dependsOn.length === 0 ? (
+                {shownDeps.length === 0 ? (
                   <span className="text-ink-400">
                     {t("flowEditor.rowNoDeps")}
                   </span>
                 ) : (
-                  <span>{row.dependsOn.map(subjectForId).join("、")}</span>
+                  <span>{shownDeps.map(subjectForId).join("、")}</span>
                 )}
               </span>
             </div>
@@ -4373,10 +4513,21 @@ function TaskFormBody({
   }
 
   // Dependable list = every other non-summary task. Keeping summary tasks
-  // out avoids summary↔summary/self dependency cycles.
-  const dependableTasks = tasks
-    .filter((r) => r.rowKey !== row.rowKey && !r.isLeaderSummary && r.id.trim())
-    .map((r) => r.id);
+  // out avoids summary↔summary/self dependency cycles. With 选择器: tasks of
+  // its own branch, tasks outside every selector, and each other selector as
+  // a whole (shown as one entry, stored as all of its branch outputs).
+  const selectors = useContext(SelectorsContext);
+  const ownSelectorId = branchOf(selectors).get(row.id.trim())?.[0].id;
+  const dependableTasks = dependencyOptions(
+    row.id.trim(),
+    tasks
+      .filter((r) => r.rowKey !== row.rowKey && !r.isLeaderSummary && r.id.trim())
+      .map((r) => r.id),
+    selectors,
+  );
+  const shownDeps = collapseSelectorDeps(row.dependsOn, selectors, ownSelectorId);
+  // A dependency the rules no longer offer stays listed, so it can be unticked.
+  for (const dep of shownDeps) if (!dependableTasks.includes(dep)) dependableTasks.push(dep);
   async function onPickRepo() {
     onRepoPathEditStart();
     setPickingRepo(true);
@@ -4455,11 +4606,15 @@ function TaskFormBody({
         </label>
         <MultiSelect
           options={dependableTasks}
-          selected={row.dependsOn}
+          selected={shownDeps}
           disabled={readOnly}
-          onChange={(v) => onChange({ dependsOn: v })}
+          onChange={(v) => onChange({ dependsOn: expandSelectorDeps(v, selectors) })}
           placeholder={t("common.none")}
           renderLabel={(id) => {
+            if (isSelectorDep(id)) {
+              const sel = selectors.find((s) => selectorDepId(s.id) === id);
+              return `⑂ ${t("flowEditor.selectors.depLabel", { name: sel?.name || sel?.id || id })}`;
+            }
             const dep = tasks.find((r) => r.id === id);
             return dep?.subject.trim() || dep?.id || id;
           }}

@@ -138,10 +138,26 @@ def build_server() -> Any:
           - tasks (list): [{id, subject, owner_agent_id, is_leader_summary}] —
             an overview of the Flow's task DAG (leader summary marks the end).
           - agents (list): [{id, kind}] — the agents that execute the Flow.
+          - selectors (list): [{id, name, mode, branches: [{id, name, task_ids}]}]
+            — points where exactly one branch of tasks runs. mode "ai": the
+            leader picks; mode "human": a person must pick on the run page
+            (a run started by run_flow PAUSES there until someone does).
         """
         flow = _request("GET", f"/api/flows/{flow_id}")
         view = _detail_view(flow)
         spec = flow.get("spec") or {}
+        view["selectors"] = [
+            {
+                "id": s.get("id"),
+                "name": s.get("name"),
+                "mode": s.get("mode"),
+                "branches": [
+                    {"id": b.get("id"), "name": b.get("name"), "task_ids": b.get("taskIds") or b.get("task_ids") or []}
+                    for b in (s.get("branches") or [])
+                ],
+            }
+            for s in (spec.get("selectors") or [])
+        ]
         view["tasks"] = [
             {
                 "id": t.get("id"),
@@ -175,7 +191,9 @@ def build_server() -> Any:
 
         The run is triggered **unattended**: it skips the human merge-review,
         complaint and checkpoint phases and drives straight to a terminal status
-        (the Flow's own execution mode — normal/easy/dev — is preserved). This
+        (the Flow's own execution mode — normal/easy/dev — is preserved). A
+        human-choice selector (describe_flow) still needs a person: the run
+        pauses there until someone picks a branch on the run page. This
         call does NOT wait for the run to finish.
 
         Do not wait for the result: after this returns, report the run id to the

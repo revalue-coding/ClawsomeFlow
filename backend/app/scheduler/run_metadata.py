@@ -97,6 +97,16 @@ must import the constants from here.
   ``base_status`` (read by :func:`cleanup_terminal_status`). Old versions
   ignore the key.
 
+* :data:`SELECTOR_STATE_KEY` — 选择器 state ``{"decided": {selector_id:
+  {"branch", "source", "reason"?, "at"?}}, "waiting": {selector_id: {"why",
+  "detail"?, "at"?}}}``. ``decided`` is written ONCE per selector (by the
+  controller when the leader picks, or by ``POST /api/runs/{id}/selectors/
+  {sid}/choose`` when a person does) BEFORE any task of the chosen branch is
+  dispatched, and never changes; every reader that needs "which tasks did this
+  run leave out" (controller, finalize, complaint phase, run detail) derives it
+  from here via ``app.flow_selectors``. ``waiting`` lists selectors that wait
+  for a person. Safe default = absent (no selector decided).
+
 NOTE: the string values are a persisted on-disk contract (existing user DBs
 contain them) — never rename the values, only the Python symbols.
 """
@@ -122,6 +132,11 @@ PAUSE_STATE_KEY = "_csflow_pause_state"
 CHECKPOINT_STATE_KEY = "_csflow_checkpoint_state"
 FAILURE_GUIDANCE_KEY = "_csflow_failure_guidance"
 LEADER_FAILURE_KEY = "_csflow_leader_failure"
+#: 选择器 state: ``{"decided": {selector_id: {branch, source, reason, at}},
+#: "waiting": {selector_id: {why, detail, at}}}``. ``decided`` is the ONLY
+#: source of which branch a run took (and so of which tasks it excludes); a
+#: decision is final for the run. See app/flow_selectors.py.
+SELECTOR_STATE_KEY = "_csflow_selector_state"
 
 #: Hard cap on the staged guidance text (prompt hygiene; the box is meant for a
 #: short instruction, not a document).
@@ -132,6 +147,7 @@ PAUSE_REASON_USER = "user"                # user pressed 暂停执行
 PAUSE_REASON_FAILURE = "failure"          # backend detected a task failure
 PAUSE_REASON_INTERNAL_ERROR = "internal_error"  # scheduler exception (scenario 9)
 PAUSE_REASON_DRAIN = "drain"              # pre-stop / upgrade drain parked it
+PAUSE_REASON_SELECTOR = "selector"        # a 选择器 needs a person to pick its branch
 
 
 def pause_reason_rank(reason: str) -> int:
@@ -144,7 +160,7 @@ def pause_reason_rank(reason: str) -> int:
     r = str(reason or "").strip()
     if r == PAUSE_REASON_DRAIN:
         return 0
-    if r == PAUSE_REASON_USER:
+    if r in (PAUSE_REASON_USER, PAUSE_REASON_SELECTOR):
         return 2
     if r in (PAUSE_REASON_FAILURE, PAUSE_REASON_INTERNAL_ERROR):
         return 3
@@ -561,6 +577,91 @@ def clear_checkpoint_state(run: Any) -> None:
         run.inputs = merged
 
 
+def read_selector_state(run: Any) -> dict[str, dict[str, dict[str, str]]]:
+    """Return ``{"decided": {...}, "waiting": {...}}`` (safe empty default)."""
+    raw = (getattr(run, "inputs", None) or {}).get(SELECTOR_STATE_KEY)
+    out: dict[str, dict[str, dict[str, str]]] = {"decided": {}, "waiting": {}}
+    if not isinstance(raw, dict):
+        return out
+    for part in ("decided", "waiting"):
+        section = raw.get(part)
+        if not isinstance(section, dict):
+            continue
+        for sid, entry in section.items():
+            if not str(sid or "").strip() or not isinstance(entry, dict):
+                continue
+            clean = {str(k): str(v) for k, v in entry.items() if v is not None}
+            if part == "decided" and not clean.get("branch", "").strip():
+                continue
+            out[part][str(sid)] = clean
+    return out
+
+
+def read_selector_decisions(run: Any) -> dict[str, str]:
+    """``{selector_id: branch_id}`` — every decision this run has made."""
+    return {sid: e["branch"] for sid, e in read_selector_state(run)["decided"].items()}
+
+
+def _write_selector_state(run: Any, state: dict[str, dict[str, dict[str, str]]]) -> None:
+    inputs = dict(getattr(run, "inputs", None) or {})
+    if state["decided"] or state["waiting"]:
+        inputs[SELECTOR_STATE_KEY] = {"decided": state["decided"], "waiting": state["waiting"]}
+    else:
+        inputs.pop(SELECTOR_STATE_KEY, None)
+    run.inputs = inputs
+
+
+def write_selector_decision(
+    run: Any,
+    *,
+    selector_id: str,
+    branch_id: str,
+    source: str,
+    reason: str = "",
+    at: str | None = None,
+) -> bool:
+    """Record the branch a selector took. A decision is final: returns False
+    (writing nothing) when the selector already has one. Clears its waiting
+    entry."""
+    sid = str(selector_id or "").strip()
+    bid = str(branch_id or "").strip()
+    if not sid or not bid:
+        return False
+    state = read_selector_state(run)
+    if sid in state["decided"]:
+        return False
+    entry = {"branch": bid, "source": str(source or "")}
+    if reason.strip():
+        entry["reason"] = reason.strip()[:2000]
+    if at:
+        entry["at"] = str(at)
+    state["decided"][sid] = entry
+    state["waiting"].pop(sid, None)
+    _write_selector_state(run, state)
+    return True
+
+
+def mark_selector_waiting(run: Any, *, selector_id: str, why: str, detail: str = "", at: str | None = None) -> bool:
+    """Note that a selector waits for a person (``why``: ``human`` = it is a
+    human-choice selector, ``ai_failed`` = the leader could not decide).
+    Returns True when this changed the marker."""
+    sid = str(selector_id or "").strip()
+    state = read_selector_state(run)
+    if not sid or sid in state["decided"]:
+        return False
+    entry = {"why": str(why or "")}
+    if detail.strip():
+        entry["detail"] = detail.strip()[:2000]
+    before = state["waiting"].get(sid)
+    if before is not None and before.get("why") == entry["why"] and before.get("detail", "") == entry.get("detail", ""):
+        return False
+    if at:
+        entry["at"] = str(at)
+    state["waiting"][sid] = entry
+    _write_selector_state(run, state)
+    return True
+
+
 __all__ = [
     "CHECKPOINT_STATE_KEY",
     "DEV_PENDING_PR_AGENT_IDS_KEY",
@@ -578,6 +679,12 @@ __all__ = [
     "PAUSE_REASON_FAILURE",
     "PAUSE_REASON_INTERNAL_ERROR",
     "PAUSE_REASON_DRAIN",
+    "PAUSE_REASON_SELECTOR",
+    "SELECTOR_STATE_KEY",
+    "mark_selector_waiting",
+    "read_selector_decisions",
+    "read_selector_state",
+    "write_selector_decision",
     "POST_COMPLAINT_STATUS_KEY",
     "POST_REVIEW_TERMINAL_STATUS_KEY",
     "PRESERVE_WORKTREE_AGENT_IDS_KEY",

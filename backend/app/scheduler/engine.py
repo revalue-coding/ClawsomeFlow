@@ -664,8 +664,15 @@ class FlowScheduler:
         sees the transition. ``RunController.run_loop`` flips it to
         ``running`` itself when the loop starts.
         """
+        from app.flow_selectors import selector_structure_errors
         from app.integrations.clawteam_mcp import get_mcp_client
         store = storage or get_storage()
+        # A 选择器 that cannot be followed must never start (it would run every
+        # branch or none). Every entry point checks at trigger time already;
+        # this catches any that does not (setup failure → ``failed``).
+        problems = selector_structure_errors(controller.spec)
+        if problems:
+            raise ValueError(f"invalid selector: {problems[0]}")
         # pending → compiling
         if controller.run.status == RunStatus.pending:
             controller.run.status = RunStatus.compiling

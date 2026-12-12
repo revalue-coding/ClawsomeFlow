@@ -42,6 +42,7 @@ ERROR_TASK_OWNS_NOTHING = "TASK_OWNS_NOTHING"
 ERROR_LEADER_OWNS_WORKER_TASK = "LEADER_OWNS_WORKER_TASK"
 ERROR_SUMMARY_NO_DEPENDENCY = "SUMMARY_NO_DEPENDENCY"
 ERROR_EXTERNAL_PAIR_TOKEN_NOT_FOUND = "EXTERNAL_PAIR_TOKEN_NOT_FOUND"
+ERROR_INVALID_SELECTOR = "INVALID_SELECTOR"
 
 
 @dataclass(slots=True)
@@ -79,6 +80,7 @@ def validate_flow_spec(spec: FlowSpec) -> None:
     _check_task_references(spec)
     _check_leader_summary(spec)
     _check_dag_acyclic(spec)
+    _check_selectors(spec)
 
 
 def _check_unique_agent_ids(spec: FlowSpec) -> None:
@@ -256,6 +258,19 @@ def _check_dag_acyclic(spec: FlowSpec) -> None:
                     f"task dependencies contain a cycle: {' -> '.join(cycle)}",
                     {"cycle": cycle},
                 )
+
+
+def _check_selectors(spec: FlowSpec) -> None:
+    """选择器 structure (rules: app/flow_selectors.py)."""
+    from app.flow_selectors import selector_structure_errors
+
+    problems = selector_structure_errors(spec)
+    if problems:
+        raise FlowValidationError(
+            ERROR_INVALID_SELECTOR,
+            "; ".join(problems[:5]),
+            {"problems": problems},
+        )
 
 
 # ──────────────────────────────────────────────────────────────────────

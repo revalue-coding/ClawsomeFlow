@@ -39,6 +39,7 @@ from typing import Any
 
 from app.config import load_config
 from app.flow_modes import flow_mode, task_dev_submit_pr, task_self_merges
+from app.flow_selectors import run_excluded_task_ids
 from app.integrations.clawteam_cli import (
     ClawTeamCli,
     get_clawteam_cli,
@@ -984,7 +985,11 @@ async def compute_dev_pending_pr_agent_ids(
     agents_by_id = {a.id: a for a in spec.agents}
     failed_ids = set(read_dev_pr_failed_agent_ids(run))
     pending: set[str] = set(failed_ids)
+    # A task of a 选择器 branch not taken never ran: it left nothing unmerged.
+    excluded = run_excluded_task_ids(spec, run)
     for task in spec.tasks:
+        if task.id in excluded:
+            continue
         agent = agents_by_id.get(task.owner_agent_id)
         if agent is None or agent.kind in (AgentKind.openclaw, AgentKind.external):
             continue
@@ -1110,7 +1115,11 @@ async def compute_failed_auto_merge_agent_ids(
     )
     agents_by_id = {a.id: a for a in spec.agents}
     expected: set[str] = set()
+    excluded = run_excluded_task_ids(spec, run)
     for task in spec.tasks:
+        # A task of a 选择器 branch not taken never ran: nothing to merge.
+        if task.id in excluded:
+            continue
         # Leader summary task is treated like any other: the leader owns a
         # worktree, may modify + self-merge it, so a missed self-merge must be
         # surfaced too.

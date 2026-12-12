@@ -105,9 +105,12 @@ from app.scheduler.run_metadata import (
     read_leader_failure,
     read_pause_state,
     read_run_pr_records,
+    read_selector_decisions,
+    read_selector_state,
     write_dev_pr_failed_agent_ids,
     write_failure_guidance,
     write_pause_state,
+    write_selector_decision,
 )
 from app.scheduler.sessions.tmux_ready import (
     tmux_capture_pane,
@@ -225,6 +228,43 @@ class RunLeaderFailureView(_CamelModel):
     at: str | None = None
 
 
+class RunSelectorView(_CamelModel):
+    """A 选择器 of this run that took a branch or waits for a person.
+
+    ``branch_id`` set = decided (final); otherwise ``waiting`` says why a
+    person is needed (``human`` = a human-choice selector, ``ai_failed`` =
+    the leader could not decide). Names come from the run's spec snapshot.
+    """
+
+    selector_id: str
+    branch_id: str = ""
+    source: str = ""        # ai | user
+    reason: str = ""
+    waiting: str = ""       # human | ai_failed
+    detail: str = ""
+    at: str | None = None
+
+
+def _to_selector_views(r: FlowRun) -> list[RunSelectorView]:
+    state = read_selector_state(r)
+    out = [
+        RunSelectorView(
+            selector_id=sid,
+            branch_id=e.get("branch", ""),
+            source=e.get("source", ""),
+            reason=e.get("reason", ""),
+            at=e.get("at") or None,
+        )
+        for sid, e in state["decided"].items()
+    ]
+    out.extend(
+        RunSelectorView(selector_id=sid, waiting=e.get("why", ""), detail=e.get("detail", ""), at=e.get("at") or None)
+        for sid, e in state["waiting"].items()
+        if sid not in state["decided"]
+    )
+    return out
+
+
 def _to_leader_failure_view(r: FlowRun) -> RunLeaderFailureView | None:
     verdict = read_leader_failure(r)
     if verdict is None:
@@ -272,6 +312,8 @@ class RunSummary(_CamelModel):
     #: Present when the leader judged the run failed — shown from the review /
     #: complaint phases on, and explains a ``failed`` terminal status.
     leader_failure: RunLeaderFailureView | None = None
+    #: 选择器 decisions and waits (empty for a Flow without selectors).
+    selectors: list[RunSelectorView] = Field(default_factory=list)
 
 
 class PendingMergeView(_CamelModel):
@@ -684,6 +726,7 @@ def _to_summary(r: FlowRun) -> RunSummary:
         pause=pause_view,
         delegate_origin=_to_delegate_origin_view(r),
         leader_failure=_to_leader_failure_view(r),
+        selectors=_to_selector_views(r),
     )
 
 
@@ -794,6 +837,7 @@ def _to_detail(r: FlowRun, *, flow: Flow | None, cfg: Config) -> RunDetail:
         pause=pause_view,
         delegate_origin=_to_delegate_origin_view(r),
         leader_failure=_to_leader_failure_view(r),
+        selectors=_to_selector_views(r),
         pending_merges=pending,
         clawteam_board_url=_board_url(r.team_name, cfg),
         spec_snapshot=spec_snapshot,
@@ -1938,6 +1982,58 @@ async def continue_run(
         _stage_failure_guidance(run, guidance=guidance, flow=flow, storage=storage)
     sched = get_scheduler()
     sched.resume_run(run=run, flow=flow, storage=storage)
+    refreshed = storage.run_get(run.id) or run
+    return _to_summary(refreshed)
+
+
+class SelectorChoicePayload(_CamelModel):
+    branch_id: str
+
+
+@router.post("/runs/{run_id}/selectors/{selector_id}/choose", response_model=RunSummary)
+async def choose_selector_branch(
+    run_id: Annotated[str, Path()],
+    selector_id: Annotated[str, Path()],
+    payload: Annotated[SelectorChoicePayload, Body()],
+    user: UserDep,
+    storage: StorageDep,
+) -> RunSummary:
+    """A person picks the branch a 选择器 takes (final for the run).
+
+    Allowed while the run is driven or paused (a paused run takes it on
+    继续执行). The choice is recorded on the run — the database copy AND the
+    live controller's copy, like 暂停执行 — and the controller acts on it at its
+    next tick: the chosen branch runs, the others are left out.
+    """
+    run = storage.run_get(run_id)
+    if run is None:
+        raise ApiError("NOT_FOUND", f"run {run_id!r} not found", status_code=404)
+    _ensure_owner(run, user)
+    if run.status not in _TERMINATE_ALLOWED:
+        raise ApiError(
+            "RUN_NOT_ACTIVE",
+            f"a branch can only be chosen while the run is running or paused ({_status_str(run.status)})",
+            status_code=409,
+        )
+    flow = storage.flow_get(run.flow_id)
+    spec = FlowSpec.model_validate(flow.spec) if flow is not None else None
+    sel = next((s for s in (spec.selectors if spec else []) if s.id == selector_id), None)
+    if sel is None:
+        raise ApiError("SELECTOR_NOT_FOUND", f"selector {selector_id!r} not found", status_code=404)
+    branch_id = (payload.branch_id or "").strip()
+    if not any(b.id == branch_id for b in sel.branches):
+        raise ApiError("SELECTOR_INVALID_BRANCH", f"selector {selector_id!r} has no branch {branch_id!r}", status_code=400)
+    if selector_id in read_selector_decisions(run):
+        raise ApiError("SELECTOR_ALREADY_DECIDED", f"selector {selector_id!r} already took a branch", status_code=409)
+    at = datetime.now(timezone.utc).isoformat()
+    controller = get_scheduler().get_controller(run.id)
+    ctl_run = getattr(controller, "run", None) if controller is not None else None
+    if ctl_run is not None and selector_id in read_selector_decisions(ctl_run):
+        raise ApiError("SELECTOR_ALREADY_DECIDED", f"selector {selector_id!r} already took a branch", status_code=409)
+    write_selector_decision(run, selector_id=selector_id, branch_id=branch_id, source="user", at=at)
+    if ctl_run is not None:
+        write_selector_decision(ctl_run, selector_id=selector_id, branch_id=branch_id, source="user", at=at)
+    storage.run_update(run)
     refreshed = storage.run_get(run.id) or run
     return _to_summary(refreshed)
 

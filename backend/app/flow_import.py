@@ -33,8 +33,10 @@ from app.models import (
     ExternalNodeConfig,
     Flow,
     FlowAgent,
+    FlowSelector,
     FlowSpec,
     FlowTask,
+    SelectorBranch,
     _new_id,
     split_description,
 )
@@ -78,6 +80,21 @@ def ensure_flow_runnable(flow: Flow) -> None:
             f"flow {flow.id!r} was imported with missing or invalid fields; "
             "open it in the editor, complete it and save before running",
             status_code=409,
+        )
+    # A 选择器 that cannot be followed would run every branch (or none): never start one.
+    from app.flow_selectors import selector_structure_errors
+
+    try:
+        spec = FlowSpec.model_validate(flow.spec)
+    except Exception:
+        return
+    problems = selector_structure_errors(spec)
+    if problems:
+        raise ApiError(
+            "INVALID_SELECTOR",
+            f"flow {flow.id!r} has a selector that cannot run: {problems[0]}",
+            status_code=409,
+            details={"problems": problems},
         )
 
 
@@ -285,7 +302,51 @@ def sanitize_spec(raw: Any) -> dict[str, Any]:
         variables = {
             k: v for k, v in raw_vars.items() if isinstance(k, str) and isinstance(v, str)
         }
-    return {"agents": agents, "tasks": tasks, "variables": variables}
+    out: dict[str, Any] = {"agents": agents, "tasks": tasks, "variables": variables}
+    selectors = _sanitize_selectors(src.get("selectors"), id_map)
+    if selectors:
+        out["selectors"] = selectors
+    return out
+
+
+def _sanitize_selectors(raw: Any, id_map: dict[str, str]) -> list[dict[str, Any]]:
+    """Selectors with a valid shape; their task references follow re-numbered ids.
+
+    References are NOT dropped when they point nowhere: a selector that cannot
+    be followed fails the save-time check, so the Flow is stored incomplete
+    (and cannot run) instead of quietly running every branch.
+    """
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    mapped = lambda tid: id_map.get(tid, tid) if isinstance(tid, str) else ""  # noqa: E731
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, dict):
+            continue
+        sel = _sanitize_fields(FlowSelector, item, skip={"id", "branches"})
+        sel_id = _valid_id(item.get("id"))
+        if not sel_id or sel_id in seen:
+            sel_id = _new_id("selector")
+        seen.add(sel_id)
+        sel["id"] = sel_id
+        sel["depends_on"] = [mapped(d) for d in sel.get("depends_on") or [] if mapped(d)]
+        branches: list[dict[str, Any]] = []
+        found, raw_branches = _pick(item, "branches", "branches")
+        branch_ids: set[str] = set()
+        for b in raw_branches if found and isinstance(raw_branches, list) else []:
+            if not isinstance(b, dict):
+                continue
+            branch = _sanitize_fields(SelectorBranch, b, skip={"id"})
+            bid = _valid_id(b.get("id"))
+            if not bid or bid in branch_ids:
+                bid = _new_id("branch")
+            branch_ids.add(bid)
+            branch["id"] = bid
+            branch["task_ids"] = [mapped(t) for t in branch.get("task_ids") or [] if mapped(t)]
+            branch["output_task_id"] = mapped(branch.get("output_task_id") or "")
+            branches.append(branch)
+        sel["branches"] = branches
+        out.append(sel)
+    return out
 
 
 def _camel_keys(model: type[BaseModel], data: dict[str, Any]) -> dict[str, Any]:
@@ -321,11 +382,17 @@ def lenient_spec(raw: Any, *, by_alias: bool = True) -> dict[str, Any]:
                 for item in derived
             ]
         tasks.append(converted)
-    return {
+    out: dict[str, Any] = {
         "agents": agents,
         "tasks": tasks,
         "variables": spec["variables"],
     }
+    if spec.get("selectors"):
+        out["selectors"] = [
+            {**_camel_keys(FlowSelector, sel), "branches": [_camel_keys(SelectorBranch, b) for b in sel.get("branches") or []]}
+            for sel in spec["selectors"]
+        ]
+    return out
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -583,6 +650,12 @@ def merge_for_overwrite(old_raw: Any, new_spec: dict[str, Any]) -> dict[str, Any
     variables.update(
         {k: v for k, v in (new_spec.get("variables") or {}).items() if k != INCOMPLETE_VAR}
     )
-    return drop_remote_flow_briefs(
-        {"agents": list(agents.values()), "tasks": tasks, "variables": variables}
-    )
+    merged: dict[str, Any] = {"agents": list(agents.values()), "tasks": tasks, "variables": variables}
+    # 选择器: the import's when it has any, else the existing Flow's (a design
+    # that cannot express selectors must not silently drop them — a selector
+    # the new steps no longer fit fails the save check, so the Flow is stored
+    # incomplete instead of running every branch).
+    selectors = new_spec.get("selectors") or old.get("selectors") or []
+    if selectors:
+        merged["selectors"] = selectors
+    return drop_remote_flow_briefs(merged)

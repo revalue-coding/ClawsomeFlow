@@ -802,12 +802,71 @@ class FlowTask(_ApiBase):
         return req
 
 
+def _check_plain_id(kind: str, value: str) -> str:
+    if not value or not all(c.isalnum() or c in "-_" for c in value):
+        raise ValueError(f"{kind} id must be non-empty and contain only [A-Za-z0-9_-]")
+    return value
+
+
+class SelectorMode(str, Enum):
+    """How a selector picks its branch: the leader judges (headless), or a person chooses."""
+
+    ai = "ai"
+    human = "human"
+
+
+class SelectorBranch(_ApiBase):
+    """One packed branch of a :class:`FlowSelector`.
+
+    Its tasks are ordinary :class:`FlowTask` rows of ``FlowSpec.tasks``; the
+    branch only groups them and names the one whose report is the branch's
+    output. Cross-references are checked at save time
+    (``validators.flow._check_selectors`` / ``flow_selectors``), never here,
+    so a stored spec always loads.
+    """
+
+    id: str
+    name: str = ""
+    # What makes this the right branch (natural language). Required when the
+    # selector's mode is ``ai`` (the leader judges by it).
+    condition: str = ""
+    task_ids: list[str] = Field(default_factory=list)
+    output_task_id: str = ""
+
+    @field_validator("id")
+    @classmethod
+    def _id_charset(cls, v: str) -> str:
+        return _check_plain_id("selector branch", v)
+
+
+class FlowSelector(_ApiBase):
+    """选择器: once every task of ``depends_on`` completed, exactly ONE branch
+    runs; the tasks of every other branch are treated as if they did not exist
+    (see ``app/flow_selectors.py`` and DEV.md). Tasks downstream of the
+    selector depend on the output task of EVERY branch.
+    """
+
+    id: str
+    name: str = ""
+    mode: SelectorMode = SelectorMode.ai
+    depends_on: list[str] = Field(default_factory=list)
+    branches: list[SelectorBranch] = Field(default_factory=list)
+
+    @field_validator("id")
+    @classmethod
+    def _id_charset(cls, v: str) -> str:
+        return _check_plain_id("selector", v)
+
+
 class FlowSpec(_ApiBase):
-    """Full spec of a Flow: agents + tasks + variables."""
+    """Full spec of a Flow: agents + tasks + variables (+ selectors)."""
 
     agents: list[FlowAgent]
     tasks: list[FlowTask]
     variables: dict[str, str] = Field(default_factory=dict)
+    # Additive with a safe default → old specs load unchanged. An older backend
+    # ignores the field (and would then run every branch).
+    selectors: list[FlowSelector] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _external_tasks_never_time_out(self) -> FlowSpec:
