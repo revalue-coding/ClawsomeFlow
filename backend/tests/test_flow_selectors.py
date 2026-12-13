@@ -352,6 +352,51 @@ async def test_every_kind_of_branch_task_runs_by_its_own_dependencies(monkeypatc
         assert set(h.dispatched()) == starts, branch
 
 
+async def test_a_remote_flow_as_branch_output_hands_its_result_downstream(monkeypatch) -> None:
+    """A branch taken out into a Flow of its own (Studio's 抽取为子流程) is one remote hyFlow
+    task, the branch's output: chosen, it runs; once it reports back the task after the
+    selector gets its result, and nothing of the branch left out."""
+    agents = [
+        _agent("u"), _agent("a"), _agent("d"), _agent("leader", leader=True),
+        _external("r", ExternalChannel.remote_csflow, base_url="http://peer:17017", flow_id="f-sub",
+                  pair_token_ref="peer"),
+    ]
+    spec = FlowSpec.model_validate({
+        "agents": [a.model_dump(mode="json", by_alias=True) for a in agents],
+        "tasks": [
+            {"id": "up", "ownerAgentId": "u", "subject": "需求分析", "dependsOn": []},
+            {"id": "a1", "ownerAgentId": "a", "subject": "直接发布", "dependsOn": ["up"]},
+            {"id": "r1", "ownerAgentId": "r", "subject": "完整评审", "dependsOn": ["up"]},
+            {"id": "down", "ownerAgentId": "d", "subject": "归档", "dependsOn": ["a1", "r1"]},
+            {"id": "ts", "ownerAgentId": "leader", "subject": "汇总", "dependsOn": ["down"], "isLeaderSummary": True},
+        ],
+        "selectors": [{
+            "id": "S", "name": "发布方式", "mode": "ai", "dependsOn": ["up"],
+            "branches": [
+                {"id": "A", "condition": "改动小", "taskIds": ["a1"], "outputTaskId": "a1"},
+                {"id": "B", "condition": "改动大", "taskIds": ["r1"], "outputTaskId": "r1"},
+            ],
+        }],
+    })
+    assert selector_structure_errors(spec) == []
+    tasks = {t.id: t for t in spec.tasks}
+    h = _Harness(spec, monkeypatch, run_id="run-selremote1")
+    h.inbox[:] = [{"from_agent": "u", "content": "task up done: 需求ABC"}]
+    h.leader_replies[:] = ["csflow-selector: S B\nreason: 改动大"]
+    h.set(up="completed", a1="pending", r1="pending", down="blocked", ts="blocked")
+    for _ in range(3):
+        await h.rc.tick()
+    assert set(h.dispatched()) == {"r1"}
+    assert "a1" in excluded_task_ids(spec, read_selector_decisions(get_storage().run_get(h.run.id)))
+    # The remote Flow's result comes in as any external result does: a line from its node.
+    h.inbox.append({"from_agent": "r", "content": "task r1 done: 评审通过 PR-42"})
+    h.set(up="completed", a1="completed", r1="completed", down="pending", ts="blocked")
+    await h.rc.tick()
+    ctx = await h.rc._compose_dispatch_context(next(a for a in agents if a.id == "d"), tasks["down"])
+    assert [o.task_id for o in ctx.upstream_outputs] == ["r1"]
+    assert "PR-42" in repr(ctx.upstream_outputs[0])
+
+
 async def test_a_branch_task_without_upstreams_gets_what_any_first_task_gets(monkeypatch) -> None:
     """The flow goal and the run's params reach a branch task with no upstream exactly as
     they reach a task outside every selector with no upstream."""
