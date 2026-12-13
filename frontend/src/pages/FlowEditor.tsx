@@ -2141,8 +2141,16 @@ export function FlowEditor() {
     setEditingSelector(null);
   }
 
+  /** A selector goes with the tasks of its branches (the user confirmed that). */
   function removeSelector(selectorId: string) {
+    const sel = selectors.find((s) => s.id === selectorId);
+    const own = new Set((sel?.branches ?? []).flatMap((b) => b.taskIds));
     setSelectors((list) => list.filter((s) => s.id !== selectorId));
+    setTasks((rows) =>
+      rows
+        .filter((r) => !own.has(r.id.trim()))
+        .map((r) => (r.dependsOn.some((d) => own.has(d)) ? { ...r, dependsOn: r.dependsOn.filter((d) => !own.has(d)) } : r)),
+    );
     setEditingSelector(null);
   }
 
@@ -3163,7 +3171,10 @@ export function FlowEditor() {
           onSave={saveSelector}
           onRemove={async () => {
             const ok = await confirm(
-              t("flowEditor.selectors.removeConfirm", { name: editingSelector.name || editingSelector.id }),
+              t("flowEditor.selectors.removeConfirm", {
+                name: editingSelector.name || editingSelector.id,
+                count: new Set(editingSelector.branches.flatMap((b) => b.taskIds)).size,
+              }),
               { danger: true, okText: t("flowEditor.delete") },
             );
             if (ok) removeSelector(editingSelector.id);

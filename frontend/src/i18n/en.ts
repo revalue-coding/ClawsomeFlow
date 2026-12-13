@@ -310,7 +310,7 @@ const en = {
       branchTasks: "Tasks in this branch",
       addBranch: "+ Add branch",
       remove: "Delete selector",
-      removeConfirm: "Delete selector “{{name}}”? Its tasks stay as ordinary tasks (every branch will run).",
+      removeConfirm: "Delete selector “{{name}}”? The {{count}} tasks of its branches are deleted with it.",
       branchNameRequired: "Every branch needs a name",
       issues: {
         nameRequired: "A selector needs a name",

@@ -352,6 +352,73 @@ async def test_every_kind_of_branch_task_runs_by_its_own_dependencies(monkeypatc
         assert set(h.dispatched()) == starts, branch
 
 
+async def test_a_branch_task_without_upstreams_gets_what_any_first_task_gets(monkeypatch) -> None:
+    """The flow goal and the run's params reach a branch task with no upstream exactly as
+    they reach a task outside every selector with no upstream."""
+    d = _spec_dict()
+    d["tasks"][1]["dependsOn"] = []  # a1: nothing before it
+    h = _Harness(FlowSpec.model_validate(d), monkeypatch, inputs={"需求编号": "REQ-7"})
+    tasks = {t.id: t for t in h.rc.spec.tasks}
+    agents = {a.id: a for a in h.rc.spec.agents}
+    outside = await h.rc._compose_dispatch_context(agents["u"], tasks["up"])
+    inside = await h.rc._compose_dispatch_context(agents["a"], tasks["a1"])
+    for ctx in (outside, inside):
+        assert ctx.flow_description == "上线一个需求"
+        assert ctx.flow_inputs.get("需求编号") == "REQ-7"
+        assert ctx.upstream_outputs == []
+    # Dispatched once the branch is chosen, with the same goal and params as the first task.
+    h.set(up="pending", a1="pending", b1="blocked", b2="blocked", down="blocked", ts="blocked")
+    await h.rc.tick()
+    h.leader_replies[:] = ["csflow-selector: S A\nreason: 只改页面"]
+    h.inbox[:] = [{"from_agent": "u", "content": "task up done: 只改一个按钮"}]
+    h.set(up="completed", a1="pending", b1="blocked", b2="blocked", down="blocked", ts="blocked")
+    for _ in range(3):
+        await h.rc.tick()
+    msgs = {t: m for s in h.sessions.values() for t, m in s.dispatched}
+    assert {"up", "a1"} <= set(msgs)
+    # Workers get the run's params (the overall goal goes to the summary's leader) — the
+    # same for a branch task as for the first task of the flow.
+    for tid in ("up", "a1"):
+        assert "## Runtime inputs" in msgs[tid] and "REQ-7" in msgs[tid], tid
+    assert ("上线一个需求" in msgs["up"]) == ("上线一个需求" in msgs["a1"])
+
+
+async def test_entry_on_one_upstream_or_on_a_whole_selector(monkeypatch) -> None:
+    """A branch task may wait for one outside task, or for a whole selector before it (all of
+    its exits); at run time it gets that task's output, or the chosen branch's output only."""
+    d = _spec_dict("human")
+    d["tasks"] = [t for t in d["tasks"] if t["id"] not in ("down", "ts")] + [
+        {"id": "c1", "ownerAgentId": "a", "subject": "整合", "dependsOn": ["a1", "b2"]},
+        {"id": "c2", "ownerAgentId": "b", "subject": "复核需求", "dependsOn": ["up"]},
+        {"id": "ts", "ownerAgentId": "leader", "subject": "汇总", "dependsOn": ["c1", "c2"], "isLeaderSummary": True},
+    ]
+    d["selectors"].append({"id": "T", "name": "第二步", "mode": "human", "dependsOn": ["a1", "b2", "up"], "branches": [
+        {"id": "X", "taskIds": ["c1"], "outputTaskId": "c1"},
+        {"id": "Y", "taskIds": ["c2"], "outputTaskId": "c2"},
+    ]})
+    spec = FlowSpec.model_validate(d)
+    assert selector_structure_errors(spec) == []
+    validate_flow_spec(spec)
+    half = _spec_dict("human")
+    half["tasks"].append({"id": "c9", "ownerAgentId": "a", "subject": "c9", "dependsOn": ["b2"]})
+    assert any("every branch" in e for e in selector_structure_errors(FlowSpec.model_validate(half)))
+
+    inputs = {SELECTOR_STATE_KEY: {"decided": {"S": {"branch": "B", "source": "user"}, "T": {"branch": "X", "source": "user"}}, "waiting": {}}}
+    h = _Harness(spec, monkeypatch, inputs=inputs, run_id="run-sel0000w")
+    h.inbox[:] = [
+        {"from_agent": "u", "content": "task up done: UP-OUT"},
+        {"from_agent": "a", "content": "task a1 done: STRAY-A"},
+        {"from_agent": "b", "content": "task b2 done: RESULT-B"},
+    ]
+    tasks = {t.id: t for t in h.rc.spec.tasks}
+    agents = {a.id: a for a in h.rc.spec.agents}
+    c1 = await h.rc._compose_dispatch_context(agents["a"], tasks["c1"])
+    assert [o.task_id for o in c1.upstream_outputs] == ["b2"]
+    assert "RESULT-B" in repr(c1.upstream_outputs) and "STRAY-A" not in repr(c1.upstream_outputs)
+    c2 = await h.rc._compose_dispatch_context(agents["b"], tasks["c2"])
+    assert [o.task_id for o in c2.upstream_outputs] == ["up"]
+
+
 def test_exclusion_helpers() -> None:
     spec = _spec()
     index = build_index(spec)

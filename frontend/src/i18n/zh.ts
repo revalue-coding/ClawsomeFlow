@@ -310,7 +310,7 @@ const zh = {
       branchTasks: "分支里的任务",
       addBranch: "＋ 添加分支",
       remove: "删除选择器",
-      removeConfirm: "删除选择器「{{name}}」？分支里的任务保留，变回普通任务（每条分支都会执行）。",
+      removeConfirm: "删除选择器「{{name}}」？其中分支里的 {{count}} 个任务会一起删除。",
       branchNameRequired: "每条分支都要有名称",
       issues: {
         nameRequired: "选择器需要名称",
