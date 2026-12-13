@@ -73,6 +73,7 @@ import {
   branchOf,
   collapseSelectorDeps,
   dependencyOptions,
+  sealBranches,
   expandSelectorDeps,
   isSelectorDep,
   newSelectorId,
@@ -1777,6 +1778,7 @@ export function FlowEditor() {
       taskInTwoBranches: (subject) => t("flowEditor.selectors.issues.taskInTwoBranches", { subject }),
       summaryInBranch: (name) => t("flowEditor.selectors.issues.summaryInBranch", { name }),
       crossBranchDependency: (subject) => t("flowEditor.selectors.issues.crossBranchDependency", { subject }),
+      outsideDependency: (subject, name) => t("flowEditor.selectors.issues.outsideDependency", { subject, name }),
       partialDependency: (subject, name) => t("flowEditor.selectors.issues.partialDependency", { subject, name }),
       entryInsideItself: (name) => t("flowEditor.selectors.issues.entryInsideItself", { name }),
     }),
@@ -2120,19 +2122,28 @@ export function FlowEditor() {
     };
   }
 
-  /** Save a selector from its modal; whatever depended on the old outputs follows the new ones. */
-  function saveSelector(next: FlowSelector) {
-    const prev = selectors.find((s) => s.id === next.id);
+  /**
+   * Save a selector from its modal; whatever depended on the old outputs follows the new
+   * ones. A branch is sealed: what its tasks still waited for outside it moves to the entry.
+   */
+  function saveSelector(drafted: FlowSelector) {
+    const prev = selectors.find((s) => s.id === drafted.id);
     const prevOutputs = prev ? selectorOutputs(prev) : [];
+    const sealed = sealBranches(
+      drafted,
+      tasks.map((r) => ({ id: r.id.trim(), dependsOn: r.dependsOn })),
+      selectors,
+    );
+    const next = sealed.selector;
     const nextOutputs = selectorOutputs(next);
+    const sealedDeps = new Map(sealed.tasks.map((r) => [r.id, r.dependsOn]));
     const ownTasks = new Set(next.branches.flatMap((b) => b.taskIds));
-    const entry = next.dependsOn;
     setTasks((rows) =>
       rows.map((r) => {
         const tid = r.id.trim();
-        // A task newly put in a branch with nothing to wait for starts from the selector's entry.
         if (ownTasks.has(tid)) {
-          return r.dependsOn.length === 0 && entry.length ? { ...r, dependsOn: [...entry] } : r;
+          const deps = sealedDeps.get(tid) ?? r.dependsOn;
+          return deps.length === r.dependsOn.length ? r : { ...r, dependsOn: deps };
         }
         if (prevOutputs.length < 2 || !prevOutputs.every((o) => r.dependsOn.includes(o))) return r;
         const kept = r.dependsOn.filter((d) => !prevOutputs.includes(d));
@@ -3406,7 +3417,11 @@ function TaskListRow({
               {home && (
                 <span className="pill-default shrink-0 whitespace-nowrap" title={t("flowEditor.selectors.rowBadgeHint")}>
                   ⑂ {home[0].name || home[0].id} · {home[1].name || home[1].id}
-                  {home[1].outputTaskId === row.id.trim() ? ` · ${t("flowEditor.selectors.outputShort")}` : ""}
+                </span>
+              )}
+              {home && home[1].outputTaskId === row.id.trim() && (
+                <span className="shrink-0 whitespace-nowrap rounded-full bg-orange-100 px-2 py-0.5 text-xs font-medium text-orange-800 ring-1 ring-orange-300">
+                  {t("flowEditor.selectors.outputShort")}
                 </span>
               )}
               {!isSummary && row.requiresHumanCheckpoint && (

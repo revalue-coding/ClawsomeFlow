@@ -23,10 +23,13 @@ from app.flow_selectors import (
     parse_selector_reply,
     selector_structure_errors,
     undecided_task_ids,
+    with_entry_dependencies,
 )
 from app.main import create_app
 from app.models import (
     AgentKind,
+    ExternalChannel,
+    ExternalNodeConfig,
     Flow,
     FlowAgent,
     FlowRun,
@@ -81,8 +84,8 @@ def _spec_dict(mode: str = "ai", **selector_overrides: Any) -> dict[str, Any]:
         )],
         "tasks": [
             {"id": "up", "ownerAgentId": "u", "subject": "需求分析", "dependsOn": []},
-            {"id": "a1", "ownerAgentId": "a", "subject": "写页面", "dependsOn": ["up"]},
-            {"id": "b1", "ownerAgentId": "b", "subject": "写接口", "dependsOn": ["up"]},
+            {"id": "a1", "ownerAgentId": "a", "subject": "写页面", "dependsOn": []},
+            {"id": "b1", "ownerAgentId": "b", "subject": "写接口", "dependsOn": []},
             {"id": "b2", "ownerAgentId": "b", "subject": "测接口", "dependsOn": ["b1"]},
             {"id": "down", "ownerAgentId": "d", "subject": "部署", "dependsOn": ["a1", "b2"]},
             {"id": "ts", "ownerAgentId": "leader", "subject": "汇总", "dependsOn": ["down"], "isLeaderSummary": True},
@@ -228,6 +231,8 @@ def test_old_specs_load_and_selectors_round_trip_camel_case() -> None:
         (lambda d: d["selectors"][0]["branches"][0].update(condition=" "), "condition"),
         (lambda d: d["selectors"][0]["branches"][0].update(taskIds=["a1", "zz"]), "unknown task"),
         (lambda d: d["tasks"][1].update(dependsOn=["b1"]), "another branch"),
+        (lambda d: d["tasks"][1].update(dependsOn=["up"]), "outside its branch"),
+        (lambda d: d["tasks"][3].update(dependsOn=["b1", "up"]), "outside its branch"),
         (lambda d: d["tasks"][4].update(dependsOn=["a1"]), "every branch"),
         (lambda d: d["tasks"][4].update(dependsOn=["a1", "b1", "b2"]), "every branch"),
         (lambda d: d["tasks"][5].update(dependsOn=["a1"]), "every branch"),
@@ -252,8 +257,8 @@ def test_human_mode_needs_no_condition_and_selectors_can_follow_each_other() -> 
     for b in d["selectors"][0]["branches"]:
         b["condition"] = ""
     # A second selector whose entry is the first selector (all of its outputs).
-    d["tasks"].insert(4, {"id": "c1", "ownerAgentId": "a", "subject": "c1", "dependsOn": ["a1", "b2"]})
-    d["tasks"].insert(5, {"id": "c2", "ownerAgentId": "b", "subject": "c2", "dependsOn": ["a1", "b2"]})
+    d["tasks"].insert(4, {"id": "c1", "ownerAgentId": "a", "subject": "c1", "dependsOn": []})
+    d["tasks"].insert(5, {"id": "c2", "ownerAgentId": "b", "subject": "c2", "dependsOn": []})
     d["tasks"][-2]["dependsOn"] = ["c1", "c2"]
     d["selectors"].append({"id": "T", "mode": "human", "dependsOn": ["a1", "b2"], "branches": [
         {"id": "X", "taskIds": ["c1"], "outputTaskId": "c1"},
@@ -272,6 +277,73 @@ def test_two_selectors_waiting_on_each_other_are_refused() -> None:
         {"id": "Y", "taskIds": ["c2"], "outputTaskId": "c2"},
     ]})
     assert any("a loop" in e for e in selector_structure_errors(FlowSpec.model_validate(d)))
+
+
+def test_branch_start_tasks_wait_for_the_entry_at_run_time() -> None:
+    """A branch is sealed; its start tasks get the selector's entry in the spec a run executes."""
+    spec = _spec()
+    run_spec = with_entry_dependencies(spec)
+    deps = {t.id: t.depends_on for t in run_spec.tasks}
+    assert deps["a1"] == ["up"] and deps["b1"] == ["up"] and deps["b2"] == ["b1"]
+    assert deps["down"] == ["a1", "b2"]
+    assert {t.id: t.depends_on for t in spec.tasks}["a1"] == [], "the stored spec is left as it is"
+    assert with_entry_dependencies(run_spec) == run_spec
+    plain = _spec_dict()
+    plain.pop("selectors")
+    no_sel = FlowSpec.model_validate(plain)
+    assert with_entry_dependencies(no_sel) is no_sel
+
+
+def _external(aid: str, channel: ExternalChannel, **kw: Any) -> FlowAgent:
+    return FlowAgent(id=aid, kind=AgentKind.external, external=ExternalNodeConfig(channel=channel, **kw))
+
+
+async def test_the_entry_reaches_every_kind_of_branch_start(monkeypatch) -> None:
+    """Local agent, human, webhook and remote hyFlow start tasks all get the entry's output;
+    the entry hands a remote start its params like any direct downstream."""
+    agents = [
+        _agent("u"), _agent("b"), _agent("d"), _agent("leader", leader=True),
+        _external("h", ExternalChannel.human),
+        _external("w", ExternalChannel.webhook, endpoint_url="http://partner.example/hook"),
+        _external("r", ExternalChannel.remote_csflow, base_url="http://peer:17017", flow_id="f-remote",
+                  pair_token_ref="peer", remote_param_fields=["需求描述"]),
+    ]
+    spec = FlowSpec.model_validate({
+        "agents": [a.model_dump(mode="json", by_alias=True) for a in agents],
+        "tasks": [
+            {"id": "up", "ownerAgentId": "u", "subject": "需求分析", "dependsOn": []},
+            {"id": "h1", "ownerAgentId": "h", "subject": "人工确认", "dependsOn": []},
+            {"id": "w1", "ownerAgentId": "w", "subject": "外部系统处理", "dependsOn": ["h1"]},
+            {"id": "r1", "ownerAgentId": "r", "subject": "远程流程", "dependsOn": []},
+            {"id": "b1", "ownerAgentId": "b", "subject": "本地开发", "dependsOn": []},
+            {"id": "b2", "ownerAgentId": "b", "subject": "合并结果", "dependsOn": ["r1", "b1"]},
+            {"id": "w2", "ownerAgentId": "w", "subject": "只有外部系统", "dependsOn": []},
+            {"id": "down", "ownerAgentId": "d", "subject": "部署", "dependsOn": ["w1", "b2", "w2"]},
+            {"id": "ts", "ownerAgentId": "leader", "subject": "汇总", "dependsOn": ["down"], "isLeaderSummary": True},
+        ],
+        "selectors": [{
+            "id": "S", "name": "方式", "mode": "human", "dependsOn": ["up"],
+            "branches": [
+                {"id": "A", "taskIds": ["h1", "w1"], "outputTaskId": "w1"},
+                {"id": "B", "taskIds": ["r1", "b1", "b2"], "outputTaskId": "b2"},
+                {"id": "C", "taskIds": ["w2"], "outputTaskId": "w2"},
+            ],
+        }],
+    })
+    assert selector_structure_errors(spec) == []
+    h = _Harness(spec, monkeypatch)
+    h.inbox[:] = [{"from_agent": "u", "content": "task up done: 需求ABC-123"}]
+    tasks = {t.id: t for t in h.rc.spec.tasks}
+    agents_by_id = {a.id: a for a in h.rc.spec.agents}
+    for start in ("h1", "r1", "b1", "w2"):
+        ctx = await h.rc._compose_dispatch_context(agents_by_id[tasks[start].owner_agent_id], tasks[start])
+        assert [o.task_id for o in ctx.upstream_outputs] == ["up"], start
+        assert "需求ABC-123" in repr(ctx.upstream_outputs[0]), start
+    # Not a start: w1 gets h1's output, not the entry's.
+    w1 = await h.rc._compose_dispatch_context(agents_by_id["w"], tasks["w1"])
+    assert [o.task_id for o in w1.upstream_outputs] == ["h1"]
+    up_ctx = await h.rc._compose_dispatch_context(agents_by_id["u"], tasks["up"])
+    assert [t.downstream_task_id for t in up_ctx.remote_param_targets] == ["r1"]
 
 
 def test_exclusion_helpers() -> None:
@@ -330,6 +402,9 @@ async def test_branches_wait_for_the_choice_and_only_the_chosen_one_runs(monkeyp
     assert "需要新增一个接口" in h.leader_prompts[0] and "`A`" in h.leader_prompts[0]
     assert read_selector_decisions(get_storage().run_get(h.run.id)) == {"S": "B"}, "decision must be durable"
     assert "b1" in h.dispatched() and "a1" not in h.dispatched()
+    # The entry's output reaches the chosen branch's first task through the selector.
+    [(_, b1_msg)] = [(t, m) for s in h.sessions.values() for t, m in s.dispatched if t == "b1"]
+    assert "需要新增一个接口" in b1_msg
     assert {u["task_id"] for u in h.updates if u.get("status") == "completed"} == {"ct-a1"}
     [decided] = h.events(SELECTOR_DECIDED_EVENT)
     assert decided.payload["branchId"] == "B" and decided.payload["excludedTaskIds"] == ["a1"]

@@ -18,7 +18,11 @@ before a run starts):
   of them; no task belongs to two branches (or two selectors — no nesting);
   the leader summary is never in a branch;
 * in ``ai`` mode every branch states its condition;
-* a task of a branch never depends on another branch of the same selector;
+* a branch is sealed: a task of a branch depends only on tasks of the same
+  branch. What comes before the selector reaches a branch through the
+  selector's ``depends_on`` only: every *start* task of a branch (no task of
+  its branch before it) waits for — and is handed the output of — those tasks
+  (:func:`with_entry_dependencies` writes this into the spec a run executes);
 * anything depending on a branch task of selector X from outside that branch
   (a downstream task, the summary, another selector's entry or branch) must
   depend on the output task of EVERY branch of X and on no other task of X;
@@ -71,6 +75,8 @@ class SelectorIndex:
     selectors: dict[str, FlowSelector] = field(default_factory=dict)
     #: task id → (selector id, branch id)
     branch_of: dict[str, tuple[str, str]] = field(default_factory=dict)
+    #: task id → its own depends_on (as stored)
+    deps: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
     @property
     def empty(self) -> bool:
@@ -104,7 +110,10 @@ def build_index(spec: FlowSpec) -> SelectorIndex:
         for b in sel.branches:
             for tid in b.task_ids:
                 branch_of.setdefault(tid, (sel.id, b.id))
-    return SelectorIndex(selectors=selectors, branch_of=branch_of)
+    return SelectorIndex(
+        selectors=selectors, branch_of=branch_of,
+        deps={t.id: tuple(t.depends_on) for t in spec.tasks},
+    )
 
 
 def selector_structure_errors(spec: FlowSpec) -> list[str]:
@@ -189,8 +198,48 @@ def selector_structure_errors(spec: FlowSpec) -> list[str]:
                 dep_home = index.branch_of.get(dep)
                 if dep_home is not None and dep_home[0] == sid and dep_home[1] != bid:
                     errors.append(f"task {t.id!r} (branch {bid!r}) depends on {dep!r} of another branch of selector {sid!r}")
+                elif dep_home != home:
+                    errors.append(
+                        f"task {t.id!r} (branch {bid!r} of selector {sid!r}) depends on {dep!r} outside its branch: "
+                        "what comes before a selector reaches its branches through the selector's depends_on only"
+                    )
+            continue
         errors.extend(_outside_dependency_errors(index, f"task {t.id!r}", t.depends_on, inside=home))
     return errors
+
+
+def branch_start_ids(index: SelectorIndex, selector_id: str, branch_id: str) -> set[str]:
+    """Tasks of a branch no task of the same branch comes before."""
+    own = index.branch_tasks(selector_id, branch_id)
+    by_id = {t: deps for t, deps in index.deps.items() if t in own}
+    return {t for t in own if not any(d in own for d in by_id.get(t, ()))}
+
+
+def with_entry_dependencies(spec: FlowSpec) -> FlowSpec:
+    """The spec a run executes: every start task of a branch also depends on its
+    selector's ``depends_on``.
+
+    A branch is sealed (see :func:`selector_structure_errors`), so this is how
+    what comes before the selector reaches it — through the ONE ordinary path
+    every task kind already uses (ClawTeam ``blocked_by`` at compile time,
+    first-level upstream outputs in the dispatch, remote param hand-off,
+    external task sheets). Idempotent; the stored spec is left as it is.
+    """
+    if not spec.selectors:
+        return spec
+    index = build_index(spec)
+    extra: dict[str, list[str]] = {}
+    for sid, sel in index.selectors.items():
+        for b in sel.branches:
+            for tid in branch_start_ids(index, sid, b.id):
+                extra[tid] = list(sel.depends_on)
+    if not extra:
+        return spec
+    tasks = []
+    for t in spec.tasks:
+        add = [d for d in extra.get(t.id, []) if d not in t.depends_on and d != t.id]
+        tasks.append(t.model_copy(update={"depends_on": [*t.depends_on, *add]}) if add else t)
+    return spec.model_copy(update={"tasks": tasks})
 
 
 def _outside_dependency_errors(
@@ -260,7 +309,9 @@ __all__ = [
     "SELECTOR_WAITING_EVENT",
     "parse_selector_reply",
     "SelectorIndex",
+    "branch_start_ids",
     "build_index",
+    "with_entry_dependencies",
     "excluded_agent_ids",
     "excluded_task_ids",
     "run_excluded_task_ids",
