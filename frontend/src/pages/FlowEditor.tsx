@@ -73,7 +73,6 @@ import {
   branchOf,
   collapseSelectorDeps,
   dependencyOptions,
-  sealBranches,
   expandSelectorDeps,
   isSelectorDep,
   newSelectorId,
@@ -1778,7 +1777,6 @@ export function FlowEditor() {
       taskInTwoBranches: (subject) => t("flowEditor.selectors.issues.taskInTwoBranches", { subject }),
       summaryInBranch: (name) => t("flowEditor.selectors.issues.summaryInBranch", { name }),
       crossBranchDependency: (subject) => t("flowEditor.selectors.issues.crossBranchDependency", { subject }),
-      outsideDependency: (subject, name) => t("flowEditor.selectors.issues.outsideDependency", { subject, name }),
       partialDependency: (subject, name) => t("flowEditor.selectors.issues.partialDependency", { subject, name }),
       entryInsideItself: (name) => t("flowEditor.selectors.issues.entryInsideItself", { name }),
     }),
@@ -2122,29 +2120,18 @@ export function FlowEditor() {
     };
   }
 
-  /**
-   * Save a selector from its modal; whatever depended on the old outputs follows the new
-   * ones. A branch is sealed: what its tasks still waited for outside it moves to the entry.
-   */
+  /** Save a selector from its modal; whatever depended on the old outputs follows the new ones. */
   function saveSelector(drafted: FlowSelector) {
     const prev = selectors.find((s) => s.id === drafted.id);
     const prevOutputs = prev ? selectorOutputs(prev) : [];
-    const sealed = sealBranches(
-      drafted,
-      tasks.map((r) => ({ id: r.id.trim(), dependsOn: r.dependsOn })),
-      selectors,
-    );
-    const next = sealed.selector;
+    const next = drafted;
     const nextOutputs = selectorOutputs(next);
-    const sealedDeps = new Map(sealed.tasks.map((r) => [r.id, r.dependsOn]));
     const ownTasks = new Set(next.branches.flatMap((b) => b.taskIds));
     setTasks((rows) =>
       rows.map((r) => {
         const tid = r.id.trim();
-        if (ownTasks.has(tid)) {
-          const deps = sealedDeps.get(tid) ?? r.dependsOn;
-          return deps.length === r.dependsOn.length ? r : { ...r, dependsOn: deps };
-        }
+        // A branch task keeps the upstreams the user chose for it (outside ones included).
+        if (ownTasks.has(tid)) return r;
         if (prevOutputs.length < 2 || !prevOutputs.every((o) => r.dependsOn.includes(o))) return r;
         const kept = r.dependsOn.filter((d) => !prevOutputs.includes(d));
         return { ...r, dependsOn: [...kept, ...nextOutputs.filter((o) => !kept.includes(o))] };
@@ -3575,9 +3562,11 @@ function TaskListRow({
           {!isSummary ? (
             <button
               type="button"
-              className="inline-flex h-6 w-6 items-center justify-center rounded text-ink-400 hover:bg-rose-50 hover:text-rose-600"
+              className="inline-flex h-6 w-6 items-center justify-center rounded text-ink-400 hover:bg-rose-50 hover:text-rose-600 disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-ink-400"
               onClick={onRemove}
-              title={t("flowEditor.delete")}
+              // A branch's 出口节点 goes with its branch only.
+              disabled={home?.[1].outputTaskId === row.id.trim()}
+              title={home?.[1].outputTaskId === row.id.trim() ? t("flowEditor.selectors.exitLocked") : t("flowEditor.delete")}
               aria-label={t("flowEditor.delete")}
             >
               <CloseIcon className="h-3.5 w-3.5" />

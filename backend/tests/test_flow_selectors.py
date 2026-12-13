@@ -23,7 +23,6 @@ from app.flow_selectors import (
     parse_selector_reply,
     selector_structure_errors,
     undecided_task_ids,
-    with_entry_dependencies,
 )
 from app.main import create_app
 from app.models import (
@@ -84,8 +83,8 @@ def _spec_dict(mode: str = "ai", **selector_overrides: Any) -> dict[str, Any]:
         )],
         "tasks": [
             {"id": "up", "ownerAgentId": "u", "subject": "需求分析", "dependsOn": []},
-            {"id": "a1", "ownerAgentId": "a", "subject": "写页面", "dependsOn": []},
-            {"id": "b1", "ownerAgentId": "b", "subject": "写接口", "dependsOn": []},
+            {"id": "a1", "ownerAgentId": "a", "subject": "写页面", "dependsOn": ["up"]},
+            {"id": "b1", "ownerAgentId": "b", "subject": "写接口", "dependsOn": ["up"]},
             {"id": "b2", "ownerAgentId": "b", "subject": "测接口", "dependsOn": ["b1"]},
             {"id": "down", "ownerAgentId": "d", "subject": "部署", "dependsOn": ["a1", "b2"]},
             {"id": "ts", "ownerAgentId": "leader", "subject": "汇总", "dependsOn": ["down"], "isLeaderSummary": True},
@@ -135,10 +134,9 @@ class _Harness:
     leader inbox, fake ClawTeam updates and a scripted headless leader."""
 
     def __init__(self, spec: FlowSpec, monkeypatch: pytest.MonkeyPatch, *, inputs: dict | None = None,
-                 update_ok: bool = True) -> None:
+                 update_ok: bool = True, run_id: str = "run-sel00001") -> None:
         storage = get_storage()
         flow = storage.flow_create(Flow(name="f", description="上线一个需求", owner_user="alice").with_spec(spec))
-        run_id = "run-sel00001"
         self.run = storage.run_create(FlowRun(
             id=run_id, flow_id=flow.id, flow_version=1, team_name=team_name_for_run(run_id),
             status=RunStatus.running, inputs=dict(inputs or {}), user="alice",
@@ -231,8 +229,6 @@ def test_old_specs_load_and_selectors_round_trip_camel_case() -> None:
         (lambda d: d["selectors"][0]["branches"][0].update(condition=" "), "condition"),
         (lambda d: d["selectors"][0]["branches"][0].update(taskIds=["a1", "zz"]), "unknown task"),
         (lambda d: d["tasks"][1].update(dependsOn=["b1"]), "another branch"),
-        (lambda d: d["tasks"][1].update(dependsOn=["up"]), "outside its branch"),
-        (lambda d: d["tasks"][3].update(dependsOn=["b1", "up"]), "outside its branch"),
         (lambda d: d["tasks"][4].update(dependsOn=["a1"]), "every branch"),
         (lambda d: d["tasks"][4].update(dependsOn=["a1", "b1", "b2"]), "every branch"),
         (lambda d: d["tasks"][5].update(dependsOn=["a1"]), "every branch"),
@@ -279,28 +275,31 @@ def test_two_selectors_waiting_on_each_other_are_refused() -> None:
     assert any("a loop" in e for e in selector_structure_errors(FlowSpec.model_validate(d)))
 
 
-def test_branch_start_tasks_wait_for_the_entry_at_run_time() -> None:
-    """A branch is sealed; its start tasks get the selector's entry in the spec a run executes."""
-    spec = _spec()
-    run_spec = with_entry_dependencies(spec)
-    deps = {t.id: t.depends_on for t in run_spec.tasks}
-    assert deps["a1"] == ["up"] and deps["b1"] == ["up"] and deps["b2"] == ["b1"]
-    assert deps["down"] == ["a1", "b2"]
-    assert {t.id: t.depends_on for t in spec.tasks}["a1"] == [], "the stored spec is left as it is"
-    assert with_entry_dependencies(run_spec) == run_spec
-    plain = _spec_dict()
-    plain.pop("selectors")
-    no_sel = FlowSpec.model_validate(plain)
-    assert with_entry_dependencies(no_sel) is no_sel
+def test_branch_tasks_depend_on_the_outside_tasks_the_user_chose() -> None:
+    """A branch task may depend on tasks outside the selector (never another branch);
+    a dependency that closes a loop is refused like any other."""
+    d = _spec_dict()
+    d["tasks"].insert(1, {"id": "extra", "ownerAgentId": "u", "subject": "补充材料", "dependsOn": []})
+    d["tasks"][4]["dependsOn"] = ["b1", "extra"]  # b2: in its branch plus one outside upstream
+    d["tasks"][2]["dependsOn"] = []  # a1 takes nothing from outside
+    spec = FlowSpec.model_validate(d)
+    assert selector_structure_errors(spec) == []
+    validate_flow_spec(spec)
+    loop = _spec_dict()
+    loop["tasks"][2]["dependsOn"] = ["down"]  # b1 waits for what waits for its branch
+    with pytest.raises(FlowValidationError) as exc:
+        validate_flow_spec(FlowSpec.model_validate(loop))
+    assert exc.value.code in ("INVALID_DAG", "INVALID_SELECTOR")
 
 
 def _external(aid: str, channel: ExternalChannel, **kw: Any) -> FlowAgent:
     return FlowAgent(id=aid, kind=AgentKind.external, external=ExternalNodeConfig(channel=channel, **kw))
 
 
-async def test_the_entry_reaches_every_kind_of_branch_start(monkeypatch) -> None:
-    """Local agent, human, webhook and remote hyFlow start tasks all get the entry's output;
-    the entry hands a remote start its params like any direct downstream."""
+async def test_every_kind_of_branch_task_runs_by_its_own_dependencies(monkeypatch) -> None:
+    """Local agent, human, webhook and remote hyFlow tasks in a branch: the ones that depend on
+    an outside upstream get its output (a remote one its params too), the ones that depend on
+    nothing are dispatched once the branch is chosen."""
     agents = [
         _agent("u"), _agent("b"), _agent("d"), _agent("leader", leader=True),
         _external("h", ExternalChannel.human),
@@ -312,38 +311,45 @@ async def test_the_entry_reaches_every_kind_of_branch_start(monkeypatch) -> None
         "agents": [a.model_dump(mode="json", by_alias=True) for a in agents],
         "tasks": [
             {"id": "up", "ownerAgentId": "u", "subject": "需求分析", "dependsOn": []},
-            {"id": "h1", "ownerAgentId": "h", "subject": "人工确认", "dependsOn": []},
-            {"id": "w1", "ownerAgentId": "w", "subject": "外部系统处理", "dependsOn": ["h1"]},
-            {"id": "r1", "ownerAgentId": "r", "subject": "远程流程", "dependsOn": []},
+            {"id": "h1", "ownerAgentId": "h", "subject": "人工确认", "dependsOn": ["up"]},
+            {"id": "w1", "ownerAgentId": "w", "subject": "外部系统处理", "dependsOn": []},
+            {"id": "wa", "ownerAgentId": "w", "subject": "汇合", "dependsOn": ["h1", "w1"]},
+            {"id": "r1", "ownerAgentId": "r", "subject": "远程流程", "dependsOn": ["up"]},
             {"id": "b1", "ownerAgentId": "b", "subject": "本地开发", "dependsOn": []},
             {"id": "b2", "ownerAgentId": "b", "subject": "合并结果", "dependsOn": ["r1", "b1"]},
-            {"id": "w2", "ownerAgentId": "w", "subject": "只有外部系统", "dependsOn": []},
-            {"id": "down", "ownerAgentId": "d", "subject": "部署", "dependsOn": ["w1", "b2", "w2"]},
+            {"id": "down", "ownerAgentId": "d", "subject": "部署", "dependsOn": ["wa", "b2"]},
             {"id": "ts", "ownerAgentId": "leader", "subject": "汇总", "dependsOn": ["down"], "isLeaderSummary": True},
         ],
         "selectors": [{
-            "id": "S", "name": "方式", "mode": "human", "dependsOn": ["up"],
+            "id": "S", "name": "方式", "mode": "ai", "dependsOn": ["up"],
             "branches": [
-                {"id": "A", "taskIds": ["h1", "w1"], "outputTaskId": "w1"},
-                {"id": "B", "taskIds": ["r1", "b1", "b2"], "outputTaskId": "b2"},
-                {"id": "C", "taskIds": ["w2"], "outputTaskId": "w2"},
+                {"id": "A", "condition": "人工", "taskIds": ["h1", "w1", "wa"], "outputTaskId": "wa"},
+                {"id": "B", "condition": "远程", "taskIds": ["r1", "b1", "b2"], "outputTaskId": "b2"},
             ],
         }],
     })
     assert selector_structure_errors(spec) == []
-    h = _Harness(spec, monkeypatch)
-    h.inbox[:] = [{"from_agent": "u", "content": "task up done: 需求ABC-123"}]
-    tasks = {t.id: t for t in h.rc.spec.tasks}
-    agents_by_id = {a.id: a for a in h.rc.spec.agents}
-    for start in ("h1", "r1", "b1", "w2"):
-        ctx = await h.rc._compose_dispatch_context(agents_by_id[tasks[start].owner_agent_id], tasks[start])
-        assert [o.task_id for o in ctx.upstream_outputs] == ["up"], start
-        assert "需求ABC-123" in repr(ctx.upstream_outputs[0]), start
-    # Not a start: w1 gets h1's output, not the entry's.
-    w1 = await h.rc._compose_dispatch_context(agents_by_id["w"], tasks["w1"])
-    assert [o.task_id for o in w1.upstream_outputs] == ["h1"]
-    up_ctx = await h.rc._compose_dispatch_context(agents_by_id["u"], tasks["up"])
-    assert [t.downstream_task_id for t in up_ctx.remote_param_targets] == ["r1"]
+    tasks = {t.id: t for t in spec.tasks}
+    agents_by_id = {a.id: a for a in spec.agents}
+    for branch, starts in (("A", {"h1", "w1"}), ("B", {"r1", "b1"})):
+        h = _Harness(spec, monkeypatch, run_id=f"run-sel0000{branch.lower()}")
+        h.inbox[:] = [{"from_agent": "u", "content": "task up done: 需求ABC-123"}]
+        for tid in ("h1", "r1", "w1", "b1"):
+            ctx = await h.rc._compose_dispatch_context(agents_by_id[tasks[tid].owner_agent_id], tasks[tid])
+            outputs = [o.task_id for o in ctx.upstream_outputs]
+            assert outputs == (["up"] if tid in ("h1", "r1") else []), tid
+            if outputs:
+                assert "需求ABC-123" in repr(ctx.upstream_outputs[0])
+        up_ctx = await h.rc._compose_dispatch_context(agents_by_id["u"], tasks["up"])
+        assert [t.downstream_task_id for t in up_ctx.remote_param_targets] == ["r1"]
+        # Entry done, branch chosen: its tasks with nothing left to wait for go out, with or without upstreams.
+        h.leader_replies[:] = [f"csflow-selector: S {branch}\nreason: 测试"]
+        h.set(up="completed", h1="pending", w1="pending", wa="blocked", r1="pending", b1="pending",
+              b2="blocked", down="blocked", ts="blocked")
+        await h.rc.tick()
+        await h.rc.tick()
+        await h.rc.tick()
+        assert set(h.dispatched()) == starts, branch
 
 
 def test_exclusion_helpers() -> None:

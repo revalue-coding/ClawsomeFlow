@@ -43,7 +43,7 @@ import {
 } from "@/lib/dagLayeredLayout";
 import { pickExternalTaskSheet } from "@/lib/externalTaskSheet";
 import { DEFAULT_TARGET_BRANCH, getDevMode } from "@/lib/flowRuntime";
-import { excludedTaskIds, withEntryDependencies } from "@/lib/flowSelectors";
+import { excludedTaskIds } from "@/lib/flowSelectors";
 import { useSessionBackedState } from "@/lib/sessionState";
 import { RunWsEvent, eventViewToWs, openRunStream } from "@/lib/ws";
 
@@ -4945,11 +4945,7 @@ function buildTaskBoard(
   events: RunWsEvent[],
   activeCheckpoint: ActiveCheckpoint | null,
 ): TaskBoardModel {
-  // A selector's branches start from its entry: drawn the way the run executes it.
-  const tasks = withEntryDependencies(
-    Array.isArray(run.specSnapshot?.tasks) ? run.specSnapshot.tasks : [],
-    Array.isArray(run.specSnapshot?.selectors) ? run.specSnapshot.selectors : [],
-  );
+  const tasks = Array.isArray(run.specSnapshot?.tasks) ? run.specSnapshot.tasks : [];
   if (tasks.length === 0) {
     return {
       visibleNodes: [],

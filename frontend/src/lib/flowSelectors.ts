@@ -59,9 +59,9 @@ export function expandSelectorDeps(ids: string[], selectors: FlowSelector[]): st
 }
 
 /**
- * What a task may depend on, in display form. A task of a branch: only tasks of its own
- * branch (a branch is sealed; what comes before the selector arrives through its entry).
- * Any other task: tasks outside every selector, and each selector as a whole.
+ * What a task may depend on, in display form: tasks outside every selector, each selector
+ * as a whole, and — for a task of a branch — the tasks of its own branch (never another
+ * branch of its selector, nor its own selector as a whole).
  */
 export function dependencyOptions(
   taskId: string,
@@ -70,67 +70,12 @@ export function dependencyOptions(
 ): string[] {
   const homes = branchOf(selectors);
   const home = homes.get(taskId);
-  if (home) {
-    return candidates.filter((id) => {
-      const at = homes.get(id);
-      return Boolean(at && at[0].id === home[0].id && at[1].id === home[1].id);
-    });
-  }
-  const plain = candidates.filter((id) => !homes.get(id));
-  return [...plain, ...selectors.map((s) => selectorDepId(s.id))];
-}
-
-/**
- * A selector whose branch tasks still depend on something outside their branch: those
- * dependencies move to the selector's entry (where they belong), the tasks keep only
- * dependencies inside their branch.
- */
-export function sealBranches<T extends { id: string; dependsOn: string[] }>(
-  sel: FlowSelector,
-  tasks: T[],
-  selectors: FlowSelector[],
-): { selector: FlowSelector; tasks: T[]; moved: boolean } {
-  const homeOf = new Map(sel.branches.flatMap((b) => b.taskIds.map((id) => [id, b.id] as const)));
-  const others = branchOf(selectors.filter((s) => s.id !== sel.id));
-  const entry = [...sel.dependsOn];
-  let moved = false;
-  const next = tasks.map((t) => {
-    const lane = homeOf.get(t.id.trim());
-    if (!lane) return t;
-    const kept = t.dependsOn.filter((d) => homeOf.get(d) === lane);
-    const outside = t.dependsOn.filter((d) => !homeOf.has(d));
-    if (kept.length === t.dependsOn.length) return t;
-    moved = true;
-    for (const d of outside) {
-      // A task of another selector means that selector as a whole: all of its outputs.
-      const at = others.get(d);
-      for (const id of at ? selectorOutputs(at[0]) : [d]) if (!entry.includes(id)) entry.push(id);
-    }
-    return { ...t, dependsOn: kept };
+  const plain = candidates.filter((id) => {
+    const at = homes.get(id);
+    return !at || (home && at[0].id === home[0].id && at[1].id === home[1].id);
   });
-  return { selector: { ...sel, dependsOn: entry }, tasks: next, moved };
-}
-
-/**
- * Dependencies as a run executes them: every start task of a branch (no task of its
- * branch before it) also waits for the selector's entry — the backend does the same.
- */
-export function withEntryDependencies<T extends { id: string; dependsOn?: string[] }>(tasks: T[], selectors: FlowSelector[]): T[] {
-  if (!selectors.length) return tasks;
-  const extra = new Map<string, string[]>();
-  for (const sel of selectors) {
-    for (const b of sel.branches) {
-      const own = new Set(b.taskIds);
-      for (const id of b.taskIds) {
-        const task = tasks.find((t) => t.id === id);
-        if (task && !(task.dependsOn ?? []).some((d) => own.has(d))) extra.set(id, sel.dependsOn);
-      }
-    }
-  }
-  return tasks.map((t) => {
-    const add = (extra.get(t.id) ?? []).filter((d) => !(t.dependsOn ?? []).includes(d) && d !== t.id);
-    return add.length ? { ...t, dependsOn: [...(t.dependsOn ?? []), ...add] } : t;
-  });
+  const whole = selectors.filter((s) => s.id !== home?.[0].id).map((s) => selectorDepId(s.id));
+  return [...plain, ...whole];
 }
 
 /** A selector after a task id changed (rename) or went away (null). */
@@ -170,7 +115,6 @@ export interface SelectorIssueMessages {
   taskInTwoBranches: (subject: string) => string;
   summaryInBranch: (name: string) => string;
   crossBranchDependency: (subject: string) => string;
-  outsideDependency: (subject: string, name: string) => string;
   partialDependency: (subject: string, name: string) => string;
   entryInsideItself: (name: string) => string;
 }
@@ -215,10 +159,6 @@ export function selectorIssues(
   const homes = branchOf(selectors);
   for (const t of tasks) {
     const home = homes.get(t.id);
-    // A branch is sealed: what comes before the selector arrives through its entry only.
-    if (home && t.dependsOn.some((d) => !homes.has(d) || homes.get(d)![0].id !== home[0].id)) {
-      issues.push({ taskId: t.id, message: m.outsideDependency(t.subject || t.id, home[0].name.trim() || home[0].id) });
-    }
     for (const sel of selectors) {
       const on = t.dependsOn.filter((d) => homes.get(d)?.[0].id === sel.id);
       if (!on.length) continue;
@@ -228,7 +168,6 @@ export function selectorIssues(
         }
         continue;
       }
-      if (home) continue;
       const outputs = selectorOutputs(sel);
       if (on.length !== outputs.length || !outputs.every((o) => on.includes(o))) {
         issues.push({ taskId: t.id, message: m.partialDependency(t.subject || t.id, label(sel)) });

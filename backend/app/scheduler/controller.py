@@ -60,7 +60,6 @@ from app.flow_selectors import (
     parse_selector_reply,
     run_excluded_task_ids,
     undecided_task_ids,
-    with_entry_dependencies,
 )
 from app.flow_selectors import (
     build_index as build_selector_index,
@@ -510,9 +509,6 @@ class RunController:
         finalize_fn=None,             # async callable(FinalizeInput, *, storage, ...) -> FinalizeOutcome
     ) -> None:
         self.run = run
-        # A selector's branches get what comes before it through its entry (see flow_selectors):
-        # everything below (task books, compile, dispatch, remote params) runs on that spec.
-        spec = with_entry_dependencies(spec)
         self.spec = spec
         self.flow = flow
         self.flow_description = flow_description
